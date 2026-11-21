@@ -1395,6 +1395,65 @@ const scenarios = {
       kiloWeeklyReq: hb.lanes.kilo.weekly.req,
     };
   },
+
+  /* NVIDIA adaptive selection (2026-11-19). Mocks inspect the request
+   * body's model field; non-NVIDIA hosts 429 so the request reaches the
+   * nvidia lane. */
+  _nvMock(tried, rule) {
+    return async (url, init = {}) => {
+      const u = String(url);
+      if (!u.includes("integrate.api.nvidia.com")) {
+        return new Response(JSON.stringify({ error: { message: "t" } }),
+          { status: 429, headers: { "retry-after": "5" } });
+      }
+      const m = JSON.parse(init.body).model;
+      tried.push(m);
+      const r = rule(m);
+      return new Response(JSON.stringify(r.json), { status: r.status, headers: r.headers || {} });
+    };
+  },
+
+  /** Dense body → 550b is tried first and serves; x-model names it. */
+  async nvidiaDensePick() {
+    const tried = [];
+    globalThis.fetch = scenarios._nvMock(tried, (m) => ({ status: 200, json: openaiOk("dense ok", m) }));
+    const worker = await loadWorker();
+    const dense = { model: "ignored-by-router", messages: [{ role: "user", content: "x".repeat(20000) }], max_tokens: 8192 };
+    const res = await postChat(worker, ENV_ALL, dense);
+    const body = await res.json();
+    return { status: res.status, xLane: res.headers.get("x-lane"), xModel: res.headers.get("x-model"), content: body?.choices?.[0]?.message?.content ?? null, tried };
+  },
+
+  /** Small body → bolt-e4b is tried first and serves. */
+  async nvidiaSmallPick() {
+    const tried = [];
+    globalThis.fetch = scenarios._nvMock(tried, (m) => ({ status: 200, json: openaiOk("small ok", m) }));
+    const worker = await loadWorker();
+    const small = { model: "ignored-by-router", messages: [{ role: "user", content: "ping" }], max_tokens: 128 };
+    const res = await postChat(worker, ENV_ALL, small);
+    const body = await res.json();
+    return { status: res.status, xLane: res.headers.get("x-lane"), xModel: res.headers.get("x-model"), content: body?.choices?.[0]?.message?.content ?? null, tried };
+  },
+
+  /** NVIDIA 429 (account-level) → lane aborts after ONE attempt; sambanova serves. */
+  async nvidia429Abort() {
+    const tried = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("api.sambanova.ai")) {
+        return new Response(JSON.stringify(openaiOk("sambanova serves")), { status: 200 });
+      }
+      if (u.includes("integrate.api.nvidia.com")) {
+        tried.push(JSON.parse(init.body).model);
+      }
+      return new Response(JSON.stringify({ error: { message: "t" } }),
+        { status: 429, headers: { "retry-after": "5" } });
+    };
+    const worker = await loadWorker();
+    const res = await postChat(worker, ENV_ALL);
+    const body = await res.json();
+    return { status: res.status, xLane: res.headers.get("x-lane"), content: body?.choices?.[0]?.message?.content ?? null, tried };
+  },
 };
 
 /* ------------------------------------------------------------------ */
@@ -1994,6 +2053,35 @@ const tests = [
       assert.equal(r.chatOk, true, "chat should return content");
       assert.equal(r.durable, false, "health must report durable:false without KV");
       assert.equal(r.kiloWeeklyReq, 1, `expected 1 live request, got ${r.kiloWeeklyReq}`);
+    },
+  },
+  {
+    name: "nvidiaDensePick",
+    note: "dense body (20k chars + max_tokens 8192) → 550b tried first and serves",
+    check(r) {
+      assert.equal(r.status, 200, `status ${r.status}`);
+      assert.equal(r.xLane, "nvidia", `x-lane ${r.xLane}`);
+      assert.equal(r.xModel, "nvidia/nemotron-3-ultra-550b-a55b", `x-model ${r.xModel}`);
+      assert.deepEqual(r.tried, ["nvidia/nemotron-3-ultra-550b-a55b"], `tried ${JSON.stringify(r.tried)}`);
+    },
+  },
+  {
+    name: "nvidiaSmallPick",
+    note: "small body (ping + max_tokens 128) → bolt-e4b tried first and serves",
+    check(r) {
+      assert.equal(r.status, 200, `status ${r.status}`);
+      assert.equal(r.xLane, "nvidia", `x-lane ${r.xLane}`);
+      assert.equal(r.xModel, "nvidia/nemotron-3.5-bolt-e4b", `x-model ${r.xModel}`);
+      assert.deepEqual(r.tried, ["nvidia/nemotron-3.5-bolt-e4b"], `tried ${JSON.stringify(r.tried)}`);
+    },
+  },
+  {
+    name: "nvidia429Abort",
+    note: "NVIDIA 429 aborts the lane after exactly 1 attempt (account-level quota); sambanova serves",
+    check(r) {
+      assert.equal(r.status, 200, `status ${r.status}`);
+      assert.equal(r.xLane, "sambanova", `x-lane ${r.xLane}`);
+      assert.equal(r.tried.length, 1, `expected exactly 1 nvidia attempt, got ${r.tried.length}: ${JSON.stringify(r.tried)}`);
     },
   },
 ];

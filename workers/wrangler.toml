@@ -1,3 +1,20 @@
 name = "ai-router"
 main = "ai-router.js"
 compatibility_date = "2026-10-01"
+
+# Live bindings (verified via API 2026-11-19): LANES_KV + secrets
+# ROUTER_KEY, NVIDIA_KEY, NVIDIA_MODEL. Do NOT deploy without the KV
+# binding — durable state (accounting, breakers, pacing) breaks.
+[[kv_namespaces]]
+binding = "LANES_KV"
+id = "12bdef850f5642f793fafebd1afe06bb"
+
+# NVIDIA_MODEL is a worker SECRET (not a [vars] entry) — set via:
+#   python3 cf.py put-secret ai-router NVIDIA_MODEL <model-id>
+# Current (2026-11-19): nvidia/nemotron-3-ultra-550b-a55b.
+# Since the 2026-11-19 adaptive-routing deploy, NVIDIA_MODEL overrides the
+# DENSE pick only — the lane carries an 8-model pool and selects per
+# request by size (dense → 550b, small → bolt-e4b, medium → laguna-xs,
+# vision → super-vl). NVIDIA_MODELS (secret) replaces the whole pool.
+# Other lane keys (GEMINI_KEY, GROQ_KEY, MISTRAL_KEY, etc.) are NOT set;
+# setting them is Zack's call (secret freeze).
