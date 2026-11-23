@@ -21,7 +21,22 @@
  *   2. groq       Groq                        — OpenAI-compatible
  *   3. mistral    Mistral La Plateforme       — OpenAI-compatible
  *   4. zai        z.ai (Zhipu GLM, intl door) — OpenAI-compatible, OPTIONAL
- *   5. nvidia     NVIDIA NIM (build.nvidia)   — OpenAI-compatible
+ *   5. nvidia     NVIDIA NIM (build.nvidia)   — OpenAI-compatible,
+ *                 ADAPTIVE POOL: size-based per-request model selection
+ *                 (dense → 550b, small → bolt-e4b, medium → laguna-xs,
+ *                 vision → super-vl) with per-model timeouts; the rest of
+ *                 the pool stays as efficiency-ordered fallback. NVIDIA
+ *                 429s are account-level → the lane aborts on 429.
+ *
+ * ADAPTIVE NVIDIA ROUTING (2026-11-19): NVIDIA is a SUITE, not one model.
+ * The nvidia lane carries a pool (see NVIDIA_POOL) and picks per request by
+ * size: dense prompts / large max_tokens → 550b with a 120s timeout and a
+ * 150s request deadline; small tasks → bolt-e4b (30s); medium → laguna-xs
+ * (30s); image content → super-vl (60s). Env overrides: NVIDIA_MODELS
+ * replaces the pool (comma-separated); NVIDIA_MODEL overrides the DENSE
+ * pick only. Measured model properties live in the capability registry
+ * (capreg query nvidia-nim-chat-*). Fallback behavior is unchanged: a
+ * failed pick fails over to the rest of the pool, then the next lane.
  *   6. openrouter OpenRouter :free models      — OpenAI-compatible
  *   7. sambanova  SambaNova Cloud             — OpenAI-compatible, OPTIONAL
  *   8. deepseek   DeepSeek (PAID lane)          — OpenAI-compatible, OPTIONAL
@@ -106,6 +121,50 @@
  */
 
 const TIMEOUT_MS = 20_000; // per-lane attempt budget
+
+/* ------------------------------------------------------------------ */
+/* NVIDIA adaptive pool (2026-11-19). NVIDIA is a SUITE, not one      */
+/* model — the lane picks per request by size (see selectNvidiaModel). */
+/* Measured properties live in the capability registry (capreg query   */
+/* nvidia-nim-chat-*): 550b dense 74 tok/s; lightning 170 tok/s        */
+/* (reasoning); bolt 89 tok/s clean content; laguna 107 tok/s clean;   */
+/* nano-omni 113 tok/s; super-vl 149 tok/s; gemma degraded (34.7s      */
+/* first-token median); glimmer reasoning-only on small budgets.       */
+/* gpt-oss-20b is EOL (absent from /v1/models, 0% serving) — it is    */
+/* NOT in this pool.                                                   */
+/* ------------------------------------------------------------------ */
+const NVIDIA_DENSE_DEFAULT = "nvidia/nemotron-3-ultra-550b-a55b";
+const NVIDIA_POOL = [
+  "nvidia/nemotron-3-ultra-550b-a55b", // dense tier
+  "nvidia/nemotron-3.5-bolt-e4b", // fast tier, clean content
+  "poolside/laguna-xs-2.1", // medium tier, clean content
+  "nvidia/nemotron-3.5-lightning-30b-a3b", // fastest measured (170 tok/s), reasoning
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning", // reasoning
+  "nvidia/nemotron-3.5-super-vl-120b-a12b", // vision tier
+  "google/gemma-4-31b-it", // degraded but alive, clean content
+  "meta/muse-glimmer-30b", // reasoning-only on small budgets
+];
+// Per-model attempt timeouts. 550b long-form latency is 42-113s measured
+// (recon W7) — the old 20s default 502'd every long call. Gemma's
+// first-token median is 34.7s. Fast models get 30s (peers answer in 3-6s).
+const NVIDIA_MODEL_TIMEOUTS = {
+  "nvidia/nemotron-3-ultra-550b-a55b": 120_000,
+  "google/gemma-4-31b-it": 60_000,
+  "nvidia/nemotron-3.5-super-vl-120b-a12b": 60_000,
+  "nvidia/nemotron-3.5-bolt-e4b": 30_000,
+  "poolside/laguna-xs-2.1": 30_000,
+  "nvidia/nemotron-3.5-lightning-30b-a3b": 30_000,
+  "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning": 30_000,
+  "meta/muse-glimmer-30b": 30_000,
+};
+// Selection thresholds (deterministic, documented). Prompt size is the
+// chars/4 estimate; max_tokens is the caller's requested output budget
+// (default assumption 1024 when unset).
+const NVIDIA_DENSE_PROMPT_TOKENS = 4000; // dense prompt → 550b
+const NVIDIA_DENSE_MAX_TOKENS = 4096; // dense output budget → 550b
+const NVIDIA_SMALL_PROMPT_TOKENS = 1000; // small prompt AND ...
+const NVIDIA_SMALL_MAX_TOKENS = 512; // ... small output budget → bolt-e4b
+const NVIDIA_DENSE_DEADLINE_MS = 150_000; // 120s attempt + failover margin
 const REQUEST_DEADLINE_MS = 90_000; // logical-request deadline (x-deadline-ms overrides)
 const MAX_BODY_BYTES = 1_048_576; // 1MB hard cap, enforced on the byte stream
 const BREAKER_FAILS = 3; // consecutive 5xx/timeout/network failures to open
@@ -187,6 +246,16 @@ function laneDefs(env) {
       tier: "keyed",
       key: env.NVIDIA_KEY,
       model: env.NVIDIA_MODEL || "meta/llama-3.3-70b-instruct",
+      // Adaptive pool: size-based pick per request (selectNvidiaModel),
+      // the rest as efficiency-ordered fallback. NVIDIA_MODELS replaces
+      // the pool; NVIDIA_MODEL overrides the DENSE pick only.
+      models: splitModels(env.NVIDIA_MODELS) || [...NVIDIA_POOL],
+      modelTimeouts: NVIDIA_MODEL_TIMEOUTS,
+      selectModel: (body) => selectNvidiaModel(body, env.NVIDIA_MODEL),
+      // NVIDIA 429s are ACCOUNT-level (39 RPM shared across models) —
+      // rotating models cannot help, so a 429 aborts the lane and cools
+      // it down instead of burning one attempt per model.
+      abortLaneOn429: true,
       rpmLimit: 40,
       supportsStream: true,
       buildRequest: (body, model, key) =>
@@ -993,6 +1062,13 @@ async function attemptModel(lane, model, body, stream, ctx) {
       const wait = cooldownFor429(res.headers);
       recordThrottle(mkey, "429 rate limited", wait);
       try { await res.body?.cancel(); } catch (_) {}
+      if (lane.abortLaneOn429) {
+        // Account-level quota (NVIDIA): the whole lane is throttled, not
+        // just this model — cool the lane key too so the next request
+        // skips the lane, and stop burning attempts on sibling models.
+        recordThrottle(lane.name, "429 rate limited (account)", wait);
+        return { action: "next", error: mkey + ": 429", was429: true, abortLane: true };
+      }
       return { action: "next", error: mkey + ": 429", was429: true };
     }
     if (res.status >= 500) {
@@ -1082,20 +1158,35 @@ async function attemptModel(lane, model, body, stream, ctx) {
 
 /**
  * Attempt ONE lane: rotate across its models (intra-lane load balancing)
- * until one serves. Models are efficiency-ordered per request; a throttled
- * or dead model is skipped next time via its own cooldown/breaker. The lane
- * only fails over when every model is exhausted or the key is dead.
- * Same result contract as the old single-model attemptLane.
+ * until one serves. Models are efficiency-ordered per request, with a
+ * lane's selectModel pick (NVIDIA adaptive routing) tried first; a
+ * throttled or dead model is skipped next time via its own cooldown/
+ * breaker. Each model gets its own timeout (lane.modelTimeouts, else
+ * lane.timeoutMs, else the 20s default), bounded by the time left on the
+ * logical deadline (ctx.deadlineAt). The lane only fails over when every
+ * model is exhausted or the key is dead (or the account is throttled on
+ * lanes with abortLaneOn429). Same result contract as before.
  */
 async function attemptLane(lane, body, stream, ctx) {
-  const models = lane.models && lane.models.length ? orderModels(lane) : [lane.model];
+  const models = lane.models && lane.models.length ? orderModelsForRequest(lane, body) : [lane.model];
   if (models.length === 0) {
     return { action: "next", error: lane.name + ": all models cooling down" };
   }
   const errors = [];
   let all429 = true;
   for (const model of models) {
-    const r = await attemptModel(lane, model, body, stream, ctx);
+    // Per-model timeout, bounded by the time left on the logical deadline.
+    // (Previously the lane's timeout was computed once and shared across
+    // models, so a late model could overrun the deadline.)
+    const remaining = ctx.deadlineAt ? ctx.deadlineAt - Date.now() : ctx.timeoutMs;
+    if (remaining <= 500) {
+      errors.push(model + ": deadline exceeded");
+      break;
+    }
+    const r = await attemptModel(lane, model, body, stream, {
+      ...ctx,
+      timeoutMs: Math.min(modelTimeoutMs(lane, model), remaining),
+    });
     if (r.action === "return") return r;
     errors.push(r.error);
     if (!r.was429) all429 = false;
@@ -1305,6 +1396,87 @@ function orderModels(lane) {
   });
 }
 
+/**
+ * NVIDIA adaptive selection (2026-11-19). Deterministic, size-based:
+ * dense prompts / large output budgets go to the biggest model with the
+ * longest timeout; small tasks flip to a small fast model; image content
+ * goes to the vision model. The pick is tried FIRST; the rest of the pool
+ * follows efficiency-ordered as fallback (orderModels), so a failed pick
+ * still fails over instead of failing the lane. A cooling-down pick is
+ * never forced — the pool order stands on its own.
+ */
+function estimatePromptTokens(body) {
+  let chars = 0;
+  for (const m of body.messages || []) chars += msgText(m.content).length;
+  return Math.ceil(chars / 4); // ~4 chars/token heuristic, documented estimate
+}
+
+function hasVisionContent(body) {
+  for (const m of body.messages || []) {
+    const c = m.content;
+    if (Array.isArray(c) && c.some((p) => p && p.type === "image_url")) return true;
+  }
+  return false;
+}
+
+function selectNvidiaModel(body, denseOverride) {
+  const dense = denseOverride || NVIDIA_DENSE_DEFAULT;
+  if (hasVisionContent(body)) return "nvidia/nemotron-3.5-super-vl-120b-a12b";
+  const promptTokens = estimatePromptTokens(body);
+  const maxOut = Number.isFinite(body.max_tokens) ? body.max_tokens : 1024;
+  if (promptTokens >= NVIDIA_DENSE_PROMPT_TOKENS || maxOut >= NVIDIA_DENSE_MAX_TOKENS) return dense;
+  if (promptTokens < NVIDIA_SMALL_PROMPT_TOKENS && maxOut <= NVIDIA_SMALL_MAX_TOKENS)
+    return "nvidia/nemotron-3.5-bolt-e4b";
+  return "poolside/laguna-xs-2.1";
+}
+
+function modelTimeoutMs(lane, model) {
+  if (lane.modelTimeouts && Number.isFinite(lane.modelTimeouts[model]))
+    return lane.modelTimeouts[model];
+  return lane.timeoutMs || TIMEOUT_MS;
+}
+
+function orderModelsForRequest(lane, body) {
+  const ordered = orderModels(lane);
+  if (typeof lane.selectModel !== "function") return ordered;
+  const pick = lane.selectModel(body);
+  if (!pick || inCooldown(modelKey(lane.name, pick))) return ordered;
+  return [pick, ...ordered.filter((m) => m !== pick)];
+}
+
+/* --- explicit model pins (2026-11-23) ---------------------------------- */
+/* Diagnosis (nim-revival, 2026-11-23): callers requesting a model by     */
+/* name — e.g. "nim/nvidia/nemotron-3-ultra-550b-a55b" — were silently    */
+/* served by whatever lane/model the failover walk reached first, because */
+/* no code path read body.model for routing: openaiCompatRequest          */
+/* overwrites body.model with the lane's pick, and the NVIDIA lane's      */
+/* selectModel picks by prompt size. 34/34 dossier calls requesting the   */
+/* 550B were answered by laguna-xs-2.1 or ministral-8b-2512.              */
+/*                                                                        */
+/* A model string of the form "<lane>/<model-id>" is now a PIN: lane      */
+/* aliases nim -> nvidia; any real lane name also works as its own        */
+/* prefix. A pinned request is attempted ONLY on that lane with ONLY      */
+/* that model (no selectModel override, no pool rotation, no cross-lane   */
+/* failover). If the pin fails, the request fails loudly with the lane's  */
+/* error — a pin is a contract, and silent substitution broke it.         */
+/* Unprefixed model strings keep the historical behavior (ignored for     */
+/* routing; the pool decides), but every response now carries             */
+/* x-model-requested / x-model-served / x-model-substituted headers so    */
+/* substitution is never silent again.                                    */
+const LANE_ALIASES = { nim: "nvidia" };
+
+function parseModelPin(modelStr, lanes) {
+  if (typeof modelStr !== "string") return null;
+  const slash = modelStr.indexOf("/");
+  if (slash <= 0) return null;
+  const prefix = modelStr.slice(0, slash);
+  const model = modelStr.slice(slash + 1);
+  if (!model) return null;
+  const laneName = LANE_ALIASES[prefix] || prefix;
+  if (!lanes.some((l) => l.name === laneName)) return null;
+  return { laneName, model };
+}
+
 /* --- admin: lane registry (ROUTER_KEY-gated by the fetch dispatcher) --- */
 
 async function readKvLanes(env) {
@@ -1418,13 +1590,18 @@ async function handleChatInner(request, env, body) {
   const lbMode = request.headers.get("x-lb") || env.LB_MODE || "efficiency";
 
   // --- logical deadline: one budget for the whole request ---
+  // deadlineAt is computed after the lanes resolve: a dense 550b pick
+  // extends the default deadline (see below) before the clock starts.
   let deadlineMs = REQUEST_DEADLINE_MS;
+  let explicitDeadline = false;
   const hdl = request.headers.get("x-deadline-ms");
   if (hdl) {
     const n = parseInt(hdl, 10);
-    if (Number.isFinite(n)) deadlineMs = Math.min(300_000, Math.max(5_000, n));
+    if (Number.isFinite(n)) {
+      deadlineMs = Math.min(300_000, Math.max(5_000, n));
+      explicitDeadline = true;
+    }
   }
-  const deadlineAt = Date.now() + deadlineMs;
 
   // --- opt-in exact-match cache (non-streaming only) ---
   let cacheTtl = 0;
@@ -1453,12 +1630,67 @@ async function handleChatInner(request, env, body) {
   }
 
   const ctx = { stream, failClosed, keylessOnly };
-  const lanes = orderLanes(
-    (await resolveLanes(env)).filter((l) => laneEligible(l, ctx)),
-    lbMode
-  );
+  const allLanes = await resolveLanes(env);
+  // Explicit model pin: "<lane>/<model-id>" (alias nim -> nvidia). A pin
+  // restricts the walk to that one lane attempting that one model; if the
+  // pinned lane is ineligible (no key, fail-closed rules), the pin is
+  // dropped and the request fails loudly below instead of substituting.
+  const pin = parseModelPin(body.model, allLanes);
+  let pinLane = null;
+  if (pin) {
+    const target = allLanes.find((l) => l.name === pin.laneName);
+    if (target && laneEligible(target, ctx)) {
+      pinLane = {
+        ...target,
+        model: pin.model,
+        models: target.models ? [pin.model] : undefined,
+        selectModel: undefined,
+      };
+    }
+  }
+  // Adaptive deadline: a dense 550b pick needs up to 120s (long-form
+  // latency 42-113s measured); the 90s default would cut it off before
+  // the model could answer. Extend only when the caller did NOT set an
+  // explicit x-deadline-ms — an explicit deadline always wins.
+  if (!explicitDeadline) {
+    const nv = allLanes.find((l) => l.name === "nvidia");
+    const dense = env.NVIDIA_MODEL || NVIDIA_DENSE_DEFAULT;
+    if (nv && nv.key && typeof nv.selectModel === "function" && nv.selectModel(body) === dense) {
+      deadlineMs = Math.max(deadlineMs, NVIDIA_DENSE_DEADLINE_MS);
+    }
+    // A pin to the dense NVIDIA model needs the same extension: the pin
+    // bypasses selectModel, so the check above never sees it.
+    if (pinLane && pin.laneName === "nvidia" && pin.model === dense) {
+      deadlineMs = Math.max(deadlineMs, NVIDIA_DENSE_DEADLINE_MS);
+    }
+  }
+  const deadlineAt = Date.now() + deadlineMs;
+  const lanes = pin
+    ? pinLane
+      ? [pinLane]
+      : [] // pin named a real lane but it is ineligible: fail loudly below
+    : orderLanes(
+        allLanes.filter((l) => laneEligible(l, ctx)),
+        lbMode
+      );
   const failures = [];
   let attempts = 0;
+
+  if (pin && !pinLane) {
+    return json(
+      {
+        error: {
+          message:
+            "pinned lane unavailable: " + pin.laneName + " (no key or excluded by request constraints); refusing to substitute another model",
+          type: "router_error",
+          pinned: pin.model,
+          failures: [],
+        },
+      },
+      502,
+      { "x-model-pinned": pin.model, "x-model-requested": String(body.model) }
+    );
+  }
 
   for (let i = 0; i < lanes.length; i++) {
     const remaining = deadlineAt - Date.now();
@@ -1489,13 +1721,13 @@ async function handleChatInner(request, env, body) {
 
     let r, consumed = 1, winner = null, errs = [];
     if (canHedge) {
-      const h = await hedgedAttempt(lane, next, body, stream, { timeoutMs }, hedgeAfterMs);
+      const h = await hedgedAttempt(lane, next, body, stream, { timeoutMs, deadlineAt }, hedgeAfterMs);
       r = h.action === "return" ? { action: "return", response: h.response } : { action: "next" };
       consumed = h.consumed;
       winner = h.winner || null;
       errs = h.errors; // [{ error, was429 }]
     } else {
-      r = await attemptLane(lane, body, stream, { timeoutMs });
+      r = await attemptLane(lane, body, stream, { timeoutMs, deadlineAt });
       errs = r.action === "next" ? [{ error: r.error, was429: !!r.was429 }] : [];
     }
     i += consumed - 1;
@@ -1511,6 +1743,19 @@ async function handleChatInner(request, env, body) {
         "x-lb-mode": lbMode,
       };
       if (winner) outHeaders["x-hedge-winner"] = winner;
+      // Loud substitution (2026-11-23): always say what was asked for and
+      // what actually served. x-model on the attempt response is the model
+      // the router SENT to the winning lane (upstream may alias it further;
+      // the body's model field shows upstream's final name). A caller who
+      // compares these three headers can never be silently substituted on
+      // again.
+      const servedModel = resp.headers.get("x-model");
+      const requestedModelId = pin ? pin.model : body.model;
+      if (body.model) outHeaders["x-model-requested"] = String(body.model);
+      if (servedModel) outHeaders["x-model-served"] = servedModel;
+      if (pin) outHeaders["x-model-pinned"] = pin.model;
+      if (requestedModelId && servedModel && servedModel !== requestedModelId)
+        outHeaders["x-model-substituted"] = "true";
       const withMeta = new Response(resp.body, {
         status: resp.status,
         headers: { ...Object.fromEntries(resp.headers.entries()), ...outHeaders },
@@ -1545,7 +1790,8 @@ async function handleChatInner(request, env, body) {
   if (failures.length === 0) {
     return json(
       { error: { message: "all lanes failed or unavailable", type: "router_error", failures: [] } },
-      502
+      502,
+      pin ? { "x-model-pinned": pin.model, "x-model-requested": String(body.model) } : {}
     );
   }
   // Honest status: every attempt was a 429 → tell the caller to back off,
@@ -1566,19 +1812,28 @@ async function handleChatInner(request, env, body) {
         },
       },
       429,
-      { "retry-after": String(minWait), "x-fallback-attempts": String(failures.length) }
+      {
+        "retry-after": String(minWait),
+        "x-fallback-attempts": String(failures.length),
+        ...(pin ? { "x-model-pinned": pin.model, "x-model-requested": String(body.model) } : {}),
+      }
     );
   }
   return json(
     {
       error: {
-        message: "all lanes failed or unavailable",
+        message: pin
+          ? "pinned model failed on its lane; no substitution attempted: " + failures.map((f) => f.error).join("; ")
+          : "all lanes failed or unavailable",
         type: "router_error",
         failures: failures.map((f) => f.error),
       },
     },
     502,
-    { "x-fallback-attempts": String(failures.length) }
+    {
+      "x-fallback-attempts": String(failures.length),
+      ...(pin ? { "x-model-pinned": pin.model, "x-model-requested": String(body.model) } : {}),
+    }
   );
 }
 
@@ -1784,6 +2039,8 @@ export default {
 /* Named exports for the node test harness (test-router.mjs). The worker
    runtime only uses `default`; Cloudflare ignores extra exports. */
 export { classifySig, recordError, recordSuccess, recordIncident, isRepeatOffender, incidents, isDegradedCompletion };
+/* NVIDIA adaptive-selection exports (test harness). */
+export { selectNvidiaModel, estimatePromptTokens, modelTimeoutMs, orderModelsForRequest, NVIDIA_POOL, NVIDIA_DENSE_DEFAULT };
 /* Weekly budget allocator exports (test harness). */
 export { paceTake, paceLeft, pace, PACE_CEIL_PER_HR, tokensOf, effScore, orderLanes, orderEfficiency, weekStartOf };
 /* Durable allocator-state exports (test harness). */

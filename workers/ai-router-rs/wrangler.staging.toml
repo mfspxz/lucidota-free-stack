@@ -1,0 +1,31 @@
+# ai-router-staging — the Rust port (ai-router-rs), staging only.
+#
+# Deliberately NOT the production shape:
+#   - separate worker name (ai-router-staging): production
+#     "ai-router" is untouched by anything in this file.
+#   - NO kv_namespaces binding: staging must never read or write
+#     the production LANES_KV namespace
+#     (12bdef850f5642f793fafebd1afe06bb). Without the binding the
+#     port runs in the same degraded in-memory mode the JS worker
+#     runs in when KV is unavailable (durable: false on /health).
+#     A staging KV namespace can be added by the owner later
+#     under a NEW namespace id — never the production id.
+#   - NO cron triggers (the JS router has none either).
+#   - NO secrets are set by this file. Any staging secrets are
+#     the owner's action (secret freeze), via the dashboard or
+#     the cf.py surrogate — never from this task.
+#
+# Build: worker-build --release (from this crate's root), which
+# produces build/worker/shim.mjs + the wasm module.
+name = "ai-router-staging"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-10-01"
+
+[build]
+command = "worker-build --release"
+
+# --- the production binding, for the flip ONLY (see
+# --- FLIP-PROCEDURE.md). Do not uncomment for staging.
+# [[kv_namespaces]]
+# binding = "LANES_KV"
+# id = "12bdef850f5642f793fafebd1afe06bb"

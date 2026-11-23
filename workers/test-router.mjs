@@ -1395,6 +1395,132 @@ const scenarios = {
       kiloWeeklyReq: hb.lanes.kilo.weekly.req,
     };
   },
+
+  /* NVIDIA adaptive selection (2026-11-19). Mocks inspect the request
+   * body's model field; non-NVIDIA hosts 429 so the request reaches the
+   * nvidia lane. */
+  _nvMock(tried, rule) {
+    return async (url, init = {}) => {
+      const u = String(url);
+      if (!u.includes("integrate.api.nvidia.com")) {
+        return new Response(JSON.stringify({ error: { message: "t" } }),
+          { status: 429, headers: { "retry-after": "5" } });
+      }
+      const m = JSON.parse(init.body).model;
+      tried.push(m);
+      const r = rule(m);
+      return new Response(JSON.stringify(r.json), { status: r.status, headers: r.headers || {} });
+    };
+  },
+
+  /** Dense body → 550b is tried first and serves; x-model names it. */
+  async nvidiaDensePick() {
+    const tried = [];
+    globalThis.fetch = scenarios._nvMock(tried, (m) => ({ status: 200, json: openaiOk("dense ok", m) }));
+    const worker = await loadWorker();
+    const dense = { model: "ignored-by-router", messages: [{ role: "user", content: "x".repeat(20000) }], max_tokens: 8192 };
+    const res = await postChat(worker, ENV_ALL, dense);
+    const body = await res.json();
+    return { status: res.status, xLane: res.headers.get("x-lane"), xModel: res.headers.get("x-model"), content: body?.choices?.[0]?.message?.content ?? null, tried };
+  },
+
+  /** Small body → bolt-e4b is tried first and serves. */
+  async nvidiaSmallPick() {
+    const tried = [];
+    globalThis.fetch = scenarios._nvMock(tried, (m) => ({ status: 200, json: openaiOk("small ok", m) }));
+    const worker = await loadWorker();
+    const small = { model: "ignored-by-router", messages: [{ role: "user", content: "ping" }], max_tokens: 128 };
+    const res = await postChat(worker, ENV_ALL, small);
+    const body = await res.json();
+    return { status: res.status, xLane: res.headers.get("x-lane"), xModel: res.headers.get("x-model"), content: body?.choices?.[0]?.message?.content ?? null, tried };
+  },
+
+  /** Model pin (2026-11-23): "nim/<id>" forces the nvidia lane + that exact
+   * model even on a small body that would normally pick bolt-e4b, and no
+   * other lane is attempted. */
+  async nimPinHonored() {
+    const hosts = [];
+    const tried = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      hosts.push(hostOf(u));
+      if (!u.includes("integrate.api.nvidia.com")) {
+        return new Response(JSON.stringify(openaiOk("WRONG LANE")), { status: 200 });
+      }
+      const m = JSON.parse(init.body).model;
+      tried.push(m);
+      return new Response(JSON.stringify(openaiOk("pinned ok", m)), { status: 200 });
+    };
+    const worker = await loadWorker();
+    const body = { model: "nim/nvidia/nemotron-3-ultra-550b-a55b", messages: [{ role: "user", content: "ping" }], max_tokens: 32 };
+    const res = await postChat(worker, ENV_ALL, body);
+    const j = await res.json();
+    return {
+      status: res.status, xLane: res.headers.get("x-lane"), xModel: res.headers.get("x-model"),
+      xPinned: res.headers.get("x-model-pinned"), xSubstituted: res.headers.get("x-model-substituted"),
+      xRequested: res.headers.get("x-model-requested"), xServed: res.headers.get("x-model-served"),
+      content: j?.choices?.[0]?.message?.content ?? null, hosts, tried,
+    };
+  },
+
+  /** Model pin failure is LOUD (2026-11-23): pinned model 500s, other lanes
+   * would serve — the router must 502 with the pin named, never substitute. */
+  async nimPinFailsLoud() {
+    const hosts = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      hosts.push(hostOf(u));
+      if (u.includes("integrate.api.nvidia.com")) {
+        return new Response(JSON.stringify({ error: { message: "boom" } }), { status: 500 });
+      }
+      return new Response(JSON.stringify(openaiOk("should never serve")), { status: 200 });
+    };
+    const worker = await loadWorker();
+    const body = { model: "nim/nvidia/nemotron-3-ultra-550b-a55b", messages: [{ role: "user", content: "ping" }], max_tokens: 32 };
+    const res = await postChat(worker, ENV_ALL, body);
+    const j = await res.json();
+    return {
+      status: res.status, xPinned: res.headers.get("x-model-pinned"),
+      msg: j?.error?.message ?? null, hosts,
+    };
+  },
+
+  /** Unpinned substitution is LOUD (2026-11-23): response headers name the
+   * requested model, the served model, and flag the substitution. */
+  async substitutionHeaders() {
+    const tried = [];
+    globalThis.fetch = scenarios._nvMock(tried, (m) => ({ status: 200, json: openaiOk("small ok", m) }));
+    const worker = await loadWorker();
+    const small = { model: "ignored-by-router", messages: [{ role: "user", content: "ping" }], max_tokens: 128 };
+    const res = await postChat(worker, ENV_ALL, small);
+    return {
+      status: res.status,
+      xRequested: res.headers.get("x-model-requested"),
+      xServed: res.headers.get("x-model-served"),
+      xSubstituted: res.headers.get("x-model-substituted"),
+      xPinned: res.headers.get("x-model-pinned"),
+    };
+  },
+
+  /** NVIDIA 429 (account-level) → lane aborts after ONE attempt; sambanova serves. */
+  async nvidia429Abort() {
+    const tried = [];
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes("api.sambanova.ai")) {
+        return new Response(JSON.stringify(openaiOk("sambanova serves")), { status: 200 });
+      }
+      if (u.includes("integrate.api.nvidia.com")) {
+        tried.push(JSON.parse(init.body).model);
+      }
+      return new Response(JSON.stringify({ error: { message: "t" } }),
+        { status: 429, headers: { "retry-after": "5" } });
+    };
+    const worker = await loadWorker();
+    const res = await postChat(worker, ENV_ALL);
+    const body = await res.json();
+    return { status: res.status, xLane: res.headers.get("x-lane"), content: body?.choices?.[0]?.message?.content ?? null, tried };
+  },
 };
 
 /* ------------------------------------------------------------------ */
@@ -1994,6 +2120,70 @@ const tests = [
       assert.equal(r.chatOk, true, "chat should return content");
       assert.equal(r.durable, false, "health must report durable:false without KV");
       assert.equal(r.kiloWeeklyReq, 1, `expected 1 live request, got ${r.kiloWeeklyReq}`);
+    },
+  },
+  {
+    name: "nvidiaDensePick",
+    note: "dense body (20k chars + max_tokens 8192) → 550b tried first and serves",
+    check(r) {
+      assert.equal(r.status, 200, `status ${r.status}`);
+      assert.equal(r.xLane, "nvidia", `x-lane ${r.xLane}`);
+      assert.equal(r.xModel, "nvidia/nemotron-3-ultra-550b-a55b", `x-model ${r.xModel}`);
+      assert.deepEqual(r.tried, ["nvidia/nemotron-3-ultra-550b-a55b"], `tried ${JSON.stringify(r.tried)}`);
+    },
+  },
+  {
+    name: "nvidiaSmallPick",
+    note: "small body (ping + max_tokens 128) → bolt-e4b tried first and serves",
+    check(r) {
+      assert.equal(r.status, 200, `status ${r.status}`);
+      assert.equal(r.xLane, "nvidia", `x-lane ${r.xLane}`);
+      assert.equal(r.xModel, "nvidia/nemotron-3.5-bolt-e4b", `x-model ${r.xModel}`);
+      assert.deepEqual(r.tried, ["nvidia/nemotron-3.5-bolt-e4b"], `tried ${JSON.stringify(r.tried)}`);
+    },
+  },
+  {
+    name: "nvidia429Abort",
+    note: "NVIDIA 429 aborts the lane after exactly 1 attempt (account-level quota); sambanova serves",
+    check(r) {
+      assert.equal(r.status, 200, `status ${r.status}`);
+      assert.equal(r.xLane, "sambanova", `x-lane ${r.xLane}`);
+      assert.equal(r.tried.length, 1, `expected exactly 1 nvidia attempt, got ${r.tried.length}: ${JSON.stringify(r.tried)}`);
+    },
+  },
+  {
+    name: "nimPinHonored",
+    note: "pin nim/nvidia/nemotron-3-ultra-550b-a55b on a small body → only the 550B is attempted, on the nvidia lane only; no substitution flag",
+    check(r) {
+      assert.equal(r.status, 200, `status ${r.status}`);
+      assert.equal(r.content, "pinned ok", `content ${r.content}`);
+      assert.equal(r.xLane, "nvidia", `x-lane ${r.xLane}`);
+      assert.equal(r.xPinned, "nvidia/nemotron-3-ultra-550b-a55b", `x-model-pinned ${r.xPinned}`);
+      assert.equal(r.xServed, "nvidia/nemotron-3-ultra-550b-a55b", `x-model-served ${r.xServed}`);
+      assert.equal(r.xSubstituted, null, `x-model-substituted should be absent, got ${r.xSubstituted}`);
+      assert.deepEqual(r.tried, ["nvidia/nemotron-3-ultra-550b-a55b"], `tried ${JSON.stringify(r.tried)}`);
+      assert.deepEqual(r.hosts, ["integrate.api.nvidia.com"], `hosts ${JSON.stringify(r.hosts)}`);
+    },
+  },
+  {
+    name: "nimPinFailsLoud",
+    note: "pinned model 500s → 502 naming the pin; no other lane is attempted even though they would serve",
+    check(r) {
+      assert.equal(r.status, 502, `status ${r.status}`);
+      assert.equal(r.xPinned, "nvidia/nemotron-3-ultra-550b-a55b", `x-model-pinned ${r.xPinned}`);
+      assert.ok(r.msg && r.msg.includes("pinned"), `error should name the pin, got: ${r.msg}`);
+      assert.deepEqual(r.hosts, ["integrate.api.nvidia.com"], `hosts ${JSON.stringify(r.hosts)}`);
+    },
+  },
+  {
+    name: "substitutionHeaders",
+    note: "unpinned request served by a different model → x-model-requested / x-model-served / x-model-substituted: true",
+    check(r) {
+      assert.equal(r.status, 200, `status ${r.status}`);
+      assert.equal(r.xRequested, "ignored-by-router", `x-model-requested ${r.xRequested}`);
+      assert.equal(r.xServed, "nvidia/nemotron-3.5-bolt-e4b", `x-model-served ${r.xServed}`);
+      assert.equal(r.xSubstituted, "true", `x-model-substituted ${r.xSubstituted}`);
+      assert.equal(r.xPinned, null, `x-model-pinned should be absent, got ${r.xPinned}`);
     },
   },
 ];

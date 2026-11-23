@@ -1,0 +1,43 @@
+[workspace]
+members = ["."]
+resolver = "2"
+
+# ai-router-worker — the Rust port of free-stack/workers/ai-router.js
+# (worklist A4, second half). Composes org-031 ref-edge-worker-shell
+# (the Worker shell) + org-035 ref-model-call-live (the model-call
+# core) + org-032 ref-breaker-quota state machines (fed through the
+# port's receipt sink) + org-026 ref-https-transport + org-028
+# credential references. The JS worker stays LIVE and authoritative
+# until the flip procedure (FLIP-PROCEDURE.md) clears its gates —
+# this crate is staging parity only. DO NOT deploy to production.
+[package]
+name = "ai-router-worker"
+version = "0.1.0"
+edition = "2021"
+description = "Rust port of the ai-router free-inference failover worker (org-031 shell + org-035 core); staging parity build, not deployed"
+license = "MIT"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+# preserve_order: provider response bodies are passed through to the
+# caller; key order must survive the parse/re-serialize round trip
+# the way the JS worker's JSON.parse/JSON.stringify does.
+serde_json = { version = "1", features = ["preserve_order"] }
+# The SSE sentinel/iterator stream adapters in lib.rs: bare
+# Stream trait objects, nothing more.
+futures-core = "0.3"
+ref-edge-worker-shell = { path = "../../../organelles/crates/ref-edge-worker-shell", default-features = false, features = ["workers"] }
+ref-model-call-live = { path = "../../../organelles/crates/ref-model-call-live", default-features = false, features = ["native", "guard-bq"] }
+ref-https-transport = { path = "../../../organelles/crates/ref-https-transport", default-features = false, features = ["native"] }
+ref-credential-broker = { path = "../../../organelles/crates/ref-credential-broker", default-features = false }
+ref-breaker-quota = { path = "../../../organelles/crates/ref-breaker-quota", default-features = false }
+ref-cf-storage = { path = "../../../organelles/crates/ref-cf-storage", default-features = false }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+worker = { version = "0.8" }
+wasm-bindgen = "0.2"
+# jsapi::now_ms reads the host Date on wasm32 (no std clock there).
+js-sys = "0.3"

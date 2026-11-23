@@ -1,0 +1,31 @@
+{
+ "annotations": {
+  "workers/triggered_by": "secret"
+ },
+ "bindings": [
+  {
+   "name": "LANES_KV",
+   "namespace_id": "12bdef850f5642f793fafebd1afe06bb",
+   "type": "kv_namespace"
+  },
+  {
+   "name": "NVIDIA_KEY",
+   "type": "secret_text"
+  },
+  {
+   "name": "NVIDIA_MODEL",
+   "type": "secret_text"
+  },
+  {
+   "name": "ROUTER_KEY",
+   "type": "secret_text"
+  }
+ ],
+ "compatibility_date": "2026-10-01",
+ "compatibility_flags": [],
+ "logpush": false,
+ "placement": {},
+ "tags": [],
+ "tail_consumers": [],
+ "usage_model": "standard"
+}
