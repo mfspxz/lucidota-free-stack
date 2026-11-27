@@ -40,13 +40,15 @@
  *   6. openrouter OpenRouter :free models      — OpenAI-compatible
  *   7. sambanova  SambaNova Cloud             — OpenAI-compatible, OPTIONAL
  *   8. deepseek   DeepSeek (PAID lane)          — OpenAI-compatible, OPTIONAL
- *   9. github-models GitHub Models (free tier)  — OpenAI-compatible, OPTIONAL
+ *   9. cerebras   Cerebras Inference Cloud      — OpenAI-compatible,
+ *                 verified 1000 RPM / 500K TPM ceiling (2026-11-24)
+ *  10. github-models GitHub Models (free tier)  — OpenAI-compatible, OPTIONAL
  *
  * Lane priority (KEYLESS tier — tried only after ALL keyed lanes fail):
- *  10. pollinations Pollinations.AI           — OpenAI-compatible, keyless
- *  11. kilo         Kilo gateway kilo-auto/free — auto-router, NEVER pin :free
- *  12. ovh          OVHcloud anonymous        — 2 req/min, parses rate-limit hdrs
- *  13. llm7         LLM7.io (keyless, no auth header) — slowest, deep fallback only
+ *  11. pollinations Pollinations.AI           — OpenAI-compatible, keyless
+ *  12. kilo         Kilo gateway kilo-auto/free — auto-router, NEVER pin :free
+ *  13. ovh          OVHcloud anonymous        — 2 req/min, parses rate-limit hdrs
+ *  14. llm7         LLM7.io (keyless, no auth header) — slowest, deep fallback only
  *
  * COMPARTMENTATION — the keyless tier is FRAGMENTS-ONLY. These lanes are
  * UNTRUSTED (anonymous/shared pools, weakest contracts). NEVER send them
@@ -57,9 +59,10 @@
  * Secrets (wrangler secret put <NAME>): ROUTER_KEY (REQUIRED — bearer token
  * for ALL routes; missing secret = 503 fail-closed), GEMINI_KEY, GROQ_KEY,
  * MISTRAL_KEY,
- * ZAI_KEY, NVIDIA_KEY, OPENROUTER_KEY, SAMBANOVA_KEY, DEEPSEEK_KEY. Optional model overrides:
+ * ZAI_KEY, NVIDIA_KEY, OPENROUTER_KEY, SAMBANOVA_KEY, DEEPSEEK_KEY,
+ * CEREBRAS_KEY. Optional model overrides:
  * GEMINI_MODEL, GROQ_MODEL, MISTRAL_MODEL, ZAI_MODEL, NVIDIA_MODEL,
- * OPENROUTER_MODEL, SAMBANOVA_MODEL, DEEPSEEK_MODEL, plus
+ * OPENROUTER_MODEL, SAMBANOVA_MODEL, DEEPSEEK_MODEL, CEREBRAS_MODEL, plus
  * POLLINATIONS_MODEL, OVH_MODEL (kilo/llm7 models are fixed by design).
  * NEVER hard-code real keys in this file.
  *
@@ -320,8 +323,23 @@ function laneDefs(env) {
         openaiCompatRequest("https://api.deepseek.com/v1", body, model, key),
     },
     {
-      name: "github-models",
+      name: "cerebras",
       priority: 9,
+      tier: "keyed",
+      key: env.CEREBRAS_KEY,
+      model: env.CEREBRAS_MODEL || "gpt-oss-120b", // live-probed 200 (2026-11-24)
+      rpmLimit: 120, // verified ceiling 1000 RPM / 500K TPM (2026-11-24) — stay well under
+      supportsStream: true,
+      // Cerebras Inference Cloud, OpenAI-compatible. Fastest verified lane
+      // in the estate by ceiling. gpt-oss-120b is a reasoner: tiny
+      // max_tokens budgets can return empty content (budget spent
+      // reasoning); real caller budgets are unaffected.
+      buildRequest: (body, model, key) =>
+        openaiCompatRequest("https://api.cerebras.ai/v1", body, model, key),
+    },
+    {
+      name: "github-models",
+      priority: 10,
       tier: "keyed",
       optional: true, // skipped cleanly when GITHUB_MODELS_KEY missing
       key: env.GITHUB_MODELS_KEY,
@@ -339,7 +357,7 @@ function laneDefs(env) {
     /* -------------------------------------------------------------- */
     {
       name: "pollinations",
-      priority: 10,
+      priority: 11,
       tier: "keyless",
       fragmentsOnly: true,
       keyless: true,
@@ -351,7 +369,7 @@ function laneDefs(env) {
     },
     {
       name: "kilo",
-      priority: 11,
+      priority: 12,
       tier: "keyless",
       fragmentsOnly: true,
       keyless: true,
@@ -366,7 +384,7 @@ function laneDefs(env) {
     },
     {
       name: "ovh",
-      priority: 12,
+      priority: 13,
       tier: "keyless",
       fragmentsOnly: true,
       keyless: true,
@@ -378,7 +396,7 @@ function laneDefs(env) {
     },
     {
       name: "llm7",
-      priority: 13,
+      priority: 14,
       tier: "keyless",
       fragmentsOnly: true,
       keyless: true,
