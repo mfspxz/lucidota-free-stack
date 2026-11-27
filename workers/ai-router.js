@@ -1885,6 +1885,26 @@ async function handleChat(request, env) {
   }
 }
 
+/**
+ * Evidence-dead: the lane's durable outcome counters (lane-level plus
+ * per-model counters for pooled lanes, whose outcomes are recorded under
+ * model keys) show at least BREAKER_FAILS attempts and zero successes.
+ * Below that attempt floor the evidence is too thin to convict a lane —
+ * absence of evidence stays unknown, not unhealthy.
+ */
+function evidenceDead(lane, s) {
+  let ok = s.ok;
+  let attempts = s.ok + s.fail;
+  if (lane.models) {
+    for (const m of lane.models) {
+      const ms = st(modelKey(lane.name, m));
+      ok += ms.ok;
+      attempts += ms.ok + ms.fail;
+    }
+  }
+  return ok === 0 && attempts >= BREAKER_FAILS;
+}
+
 async function handleHealth(env) {
   const lanes = {};
   for (const lane of await resolveLanes(env)) {
@@ -1897,9 +1917,19 @@ async function handleHealth(env) {
       weight: laneWeight(lane),
       source: lane.source || "builtin",
       configured: lane.keyless ? true : !!lane.key, // keyless lanes need no key
-      // healthy = usable right now (configured and not cooling down).
-      // The failover-drill workflow asserts on this field.
-      healthy: (lane.keyless ? true : !!lane.key) && !inCooldown(lane.name),
+      // healthy = usable right now: configured, not cooling down, and not
+      // evidence-dead. Health derives from recorded outcome evidence, not
+      // config presence alone: a lane whose durable counters (lane-level
+      // plus per-model, for pooled lanes) show >= BREAKER_FAILS attempts
+      // with zero successes is unhealthy even when a key is present.
+      // (Defect repaired 2026-11-27: gemini reported healthy:true at
+      // 0 successes / 52 failures on a dead key.) The failover-drill
+      // workflow asserts on this field.
+      healthy:
+        (lane.keyless ? true : !!lane.key) &&
+        !inCooldown(lane.name) &&
+        !evidenceDead(lane, s),
+      evidenceDead: evidenceDead(lane, s),
       rpmUsed: s.ts.length,
       rpmLimit: lane.rpmLimit,
       success: s.ok,
