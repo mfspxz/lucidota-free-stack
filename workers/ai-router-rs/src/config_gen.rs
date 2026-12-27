@@ -72,7 +72,10 @@ pub enum AuthKind {
 #[derive(Debug, Clone)]
 pub struct LaneSpec {
     pub name: String,
-    pub priority: i64,
+    /// JS lane priority is a float end-to-end (D12): a KV lane
+    /// with priority 50.5 renders 50.5 and tiebreaks at 50.5.
+    /// Builtin lanes carry integral values (1.0..=13.0).
+    pub priority: f64,
     pub tier: Tier,
     pub fragments_only: bool,
     /// Env var holding the key (keyed lanes); None for keyless.
@@ -92,6 +95,10 @@ pub struct LaneSpec {
     pub supports_stream: bool,
     pub weight: Option<f64>,
     pub source: &'static str, // "builtin" | "kv"
+    /// The JS lane's `discoverModels` flag (openrouter only): the
+    /// pool is discovered from the provider catalog when the lane
+    /// is attempted, unless an env override already fixed it.
+    pub discover_models: bool,
 }
 
 impl LaneSpec {
@@ -224,6 +231,192 @@ pub fn nvidia_dense(env: &EnvMap) -> String {
         .to_string()
 }
 
+/* ------------------------------------------------------------------ */
+/* OpenRouter free-pool discovery (JS parity, 2026-11-27). The JS     */
+/* pool is NO LONGER a static list: it is discovered from the         */
+/* provider catalog (GET https://openrouter.ai/api/v1/models —        */
+/* public, no key needed) by filtering to zero-priced `:free` chat    */
+/* models, so new free models are picked up without code changes.     */
+/* The pure filter, the pool-resolution precedence and the cache      */
+/* discipline are transcribed here; the catalog fetch itself is a     */
+/* host transport call whose result (the filtered list) reaches       */
+/* generation through `GenOptions::discovered_openrouter`.            */
+/* `openrouter/free` (the auto-router) is not a catalog `:free`       */
+/* model; it is appended last as the catch-all.                       */
+/* ------------------------------------------------------------------ */
+pub const OPENROUTER_CATALOG_URL: &str = "https://openrouter.ai/api/v1/models";
+pub const OPENROUTER_CATCH_ALL: &str = "openrouter/free";
+pub const OR_CATALOG_TTL_MS: i64 = 6 * 3600_000; // successful discovery: 6h
+pub const OR_CATALOG_NEG_TTL_MS: i64 = 5 * 60_000; // failed discovery: retry in 5m
+pub const OR_CATALOG_TIMEOUT_MS: u64 = 5_000;
+pub const OR_POOL_MAX: usize = 10; // bound per-request attempts (deadline budget)
+
+/// The last hand-verified pool (the JS `OPENROUTER_SEED_MODELS`),
+/// now strictly a fallback: it is used only when discovery is
+/// unavailable, so a catalog outage never empties the lane.
+pub const OPENROUTER_SEED_MODELS: &[&str] = &[
+    "nvidia/nemotron-3.5-lightning:free",
+    "google/gemma-4-31b-it:free",
+    "thinkingmachines/inkling:free",
+    "poolside/laguna-s-2.1:free",
+];
+
+/// One pricing field, JS `Number(v) === 0` for the shapes the
+/// catalog actually carries (decimal strings; JSON numbers are
+/// accepted too). Missing, null, empty or non-numeric values are
+/// NOT proof of free and are rejected — stricter than the JS
+/// `Number("")`/`Number(null)` coercions, in the safe direction
+/// (a priced model is never admitted on a coercion quirk).
+fn price_is_zero(v: &Value) -> bool {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            !t.is_empty() && t.parse::<f64>().map(|n| n == 0.0).unwrap_or(false)
+        }
+        Value::Number(n) => n.as_f64().map(|f| f == 0.0).unwrap_or(false),
+        _ => false,
+    }
+}
+
+/// The JS `freeModelsFromCatalog`, transcribed pure: catalog
+/// payload → ordered free chat-model id list, or None when the
+/// payload carries no usable pool. A model qualifies only when
+/// its id ends in `:free`, its pricing is exactly $0 prompt AND
+/// $0 completion, and — when the architecture states modalities
+/// as arrays — it accepts text input and emits text output.
+/// Sorted deterministically; capped at OR_POOL_MAX.
+pub fn free_models_from_catalog(payload: &Value) -> Option<Vec<String>> {
+    let data = payload.get("data")?.as_array()?;
+    let mut ids: Vec<String> = Vec::new();
+    for m in data {
+        let id = match m.get("id").and_then(|v| v.as_str()) {
+            Some(s) => s,
+            None => continue,
+        };
+        if !id.ends_with(":free") || id == OPENROUTER_CATCH_ALL {
+            continue;
+        }
+        // Pricing fields are decimal strings; a `:free` model
+        // must cost $0. Missing pricing is NOT proof of free.
+        let pricing = m.get("pricing");
+        let zero = |k: &str| {
+            pricing
+                .and_then(|p| p.get(k))
+                .map(price_is_zero)
+                .unwrap_or(false)
+        };
+        if !zero("prompt") || !zero("completion") {
+            continue;
+        }
+        // Chat models only: must accept text input and emit text.
+        // The JS excludes only when the modality list IS an array
+        // without "text"; a missing architecture passes.
+        let arch = m.get("architecture");
+        let has_text = |k: &str| -> bool {
+            match arch.and_then(|a| a.get(k)) {
+                Some(Value::Array(mods)) => mods.iter().any(|x| x.as_str() == Some("text")),
+                _ => true,
+            }
+        };
+        if !has_text("input_modalities") || !has_text("output_modalities") {
+            continue;
+        }
+        ids.push(id.to_string());
+    }
+    ids.sort(); // deterministic; per-request efficiency ordering re-ranks live
+    if ids.is_empty() {
+        None
+    } else {
+        Some(ids.into_iter().take(OR_POOL_MAX).collect())
+    }
+}
+
+/// A discovered pool as the lane walks it: the filtered models
+/// with the catch-all appended last (the JS discovery return).
+pub fn discovered_pool(discovered: &[String]) -> Vec<String> {
+    let mut pool: Vec<String> = discovered.to_vec();
+    pool.push(OPENROUTER_CATCH_ALL.to_string());
+    pool
+}
+
+/// The seed pool as the lane walks it: seed models with the
+/// catch-all last — the JS lane's static `models` shape.
+pub fn openrouter_seed_pool() -> Vec<String> {
+    let mut pool: Vec<String> = OPENROUTER_SEED_MODELS
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    pool.push(OPENROUTER_CATCH_ALL.to_string());
+    pool
+}
+
+/// The `OPENROUTER_MODELS` env override, parsed the JS way.
+pub fn openrouter_models_override(env: &EnvMap) -> Option<Vec<String>> {
+    split_models(env_get(env, "OPENROUTER_MODELS"))
+}
+
+/// The JS lane's `discoverModels` flag: discovery runs unless
+/// the env override already fixed the pool outright.
+pub fn openrouter_discovery_enabled(env: &EnvMap) -> bool {
+    openrouter_models_override(env).is_none()
+}
+
+/// Pool resolution with the JS precedence, stated once:
+/// env override wins outright (used verbatim, no catch-all
+/// appended, discovery skipped) → a discovered pool (catch-all
+/// appended last) → the seed pool (catch-all last). A failed or
+/// empty discovery therefore never empties the lane.
+pub fn resolve_openrouter_pool(env: &EnvMap, discovered: Option<Vec<String>>) -> Vec<String> {
+    if let Some(over) = openrouter_models_override(env) {
+        return over;
+    }
+    match discovered {
+        Some(d) if !d.is_empty() => discovered_pool(&d),
+        _ => openrouter_seed_pool(),
+    }
+}
+
+/// The JS per-isolate catalog cache (`orCatalogCache`), with its
+/// TTL discipline stated as data: a successful discovery is
+/// fresh for OR_CATALOG_TTL_MS; a failed or empty one is
+/// negative-cached for OR_CATALOG_NEG_TTL_MS. `fresh_pool`
+/// returns Some(pool) when the cached entry may be served
+/// without a fetch (None inside = cached failure, caller keeps
+/// the seed), and None when a fetch is due.
+#[derive(Debug, Clone, Default)]
+pub struct OrCatalogCache {
+    pub at_ms: i64,
+    pub models: Option<Vec<String>>,
+}
+
+impl OrCatalogCache {
+    pub fn fresh_pool(&self, now_ms: i64) -> Option<Option<Vec<String>>> {
+        if self.at_ms == 0 {
+            return None;
+        }
+        let ttl = if self.models.is_some() {
+            OR_CATALOG_TTL_MS
+        } else {
+            OR_CATALOG_NEG_TTL_MS
+        };
+        if now_ms - self.at_ms < ttl {
+            Some(self.models.as_ref().map(|m| discovered_pool(m)))
+        } else {
+            None
+        }
+    }
+    /// A completed fetch: `models` is the filter result (None
+    /// when the catalog yielded no usable pool — negative cache).
+    pub fn store(&mut self, now_ms: i64, models: Option<Vec<String>>) {
+        self.at_ms = now_ms;
+        self.models = models;
+    }
+    /// A failed fetch: negative cache, exactly as the JS catch.
+    pub fn store_failure(&mut self, now_ms: i64) {
+        self.store(now_ms, None);
+    }
+}
+
 /// `laneDefs(env)`, transcribed in priority order.
 pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
     let model = |var: &str, default: &str| -> String {
@@ -232,7 +425,7 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
     vec![
         LaneSpec {
             name: "gemini".into(),
-            priority: 1,
+            priority: 1.0,
             tier: Tier::Keyed,
             fragments_only: false,
             key_env: Some("GEMINI_KEY"),
@@ -251,10 +444,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: false,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "groq".into(),
-            priority: 2,
+            priority: 2.0,
             tier: Tier::Keyed,
             fragments_only: false,
             key_env: Some("GROQ_KEY"),
@@ -270,10 +464,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "mistral".into(),
-            priority: 3,
+            priority: 3.0,
             tier: Tier::Keyed,
             fragments_only: false,
             key_env: Some("MISTRAL_KEY"),
@@ -289,10 +484,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "zai".into(),
-            priority: 4,
+            priority: 4.0,
             tier: Tier::Keyed,
             fragments_only: false,
             key_env: Some("ZAI_KEY"),
@@ -308,10 +504,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "nvidia".into(),
-            priority: 5,
+            priority: 5.0,
             tier: Tier::Keyed,
             fragments_only: false,
             key_env: Some("NVIDIA_KEY"),
@@ -332,27 +529,23 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "openrouter".into(),
-            priority: 6,
+            priority: 6.0,
             tier: Tier::Keyed,
             fragments_only: false,
             key_env: Some("OPENROUTER_KEY"),
             auth: AuthKind::Bearer,
             display_model: model("OPENROUTER_MODEL", "openrouter/free"),
-            pool: Some(split_models(env_get(env, "OPENROUTER_MODELS")).unwrap_or_else(|| {
-                [
-                    "nvidia/nemotron-3.5-lightning:free",
-                    "google/gemma-4-31b-it:free",
-                    "thinkingmachines/inkling:free",
-                    "poolside/laguna-s-2.1:free",
-                    "openrouter/free",
-                ]
-                .iter()
-                .map(|s| s.to_string())
-                .collect()
-            })),
+            // Without an env override the pool is DISCOVERED from
+            // the provider catalog (see the discovery block above
+            // and GenOptions::discovered_openrouter); at spec time
+            // no discovery has run, so the spec carries the seed
+            // pool — strictly the fallback — and generation swaps
+            // in a discovered pool when one is supplied.
+            pool: Some(resolve_openrouter_pool(env, None)),
             base_url: "https://openrouter.ai/api/v1".into(),
             strategy: ModelStrategy::PoolOrder,
             timeout_ms: DEFAULT_TIMEOUT_MS,
@@ -362,10 +555,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: openrouter_discovery_enabled(env),
         },
         LaneSpec {
             name: "sambanova".into(),
-            priority: 7,
+            priority: 7.0,
             tier: Tier::Keyed,
             fragments_only: false,
             key_env: Some("SAMBANOVA_KEY"),
@@ -381,10 +575,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "deepseek".into(),
-            priority: 8,
+            priority: 8.0,
             tier: Tier::Keyed,
             fragments_only: false,
             key_env: Some("DEEPSEEK_KEY"),
@@ -400,10 +595,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "github-models".into(),
-            priority: 9,
+            priority: 9.0,
             tier: Tier::Keyed,
             fragments_only: false,
             key_env: Some("GITHUB_MODELS_KEY"),
@@ -419,10 +615,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "pollinations".into(),
-            priority: 10,
+            priority: 10.0,
             tier: Tier::Keyless,
             fragments_only: true,
             key_env: None,
@@ -438,10 +635,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "kilo".into(),
-            priority: 11,
+            priority: 11.0,
             tier: Tier::Keyless,
             fragments_only: true,
             key_env: None,
@@ -457,10 +655,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "ovh".into(),
-            priority: 12,
+            priority: 12.0,
             tier: Tier::Keyless,
             fragments_only: true,
             key_env: None,
@@ -476,10 +675,11 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
         LaneSpec {
             name: "llm7".into(),
-            priority: 13,
+            priority: 13.0,
             tier: Tier::Keyless,
             fragments_only: true,
             key_env: None,
@@ -495,6 +695,7 @@ pub fn builtin_specs(env: &EnvMap) -> Vec<LaneSpec> {
             supports_stream: true,
             weight: None,
             source: "builtin",
+            discover_models: false,
         },
     ]
 }
@@ -562,7 +763,7 @@ impl KvLane {
     pub fn to_spec(&self) -> LaneSpec {
         LaneSpec {
             name: self.name.clone(),
-            priority: self.priority as i64,
+            priority: self.priority,
             tier: Tier::Keyless,
             fragments_only: true,
             key_env: None,
@@ -578,6 +779,7 @@ impl KvLane {
             supports_stream: self.supports_stream,
             weight: Some(self.weight),
             source: "kv",
+            discover_models: false,
         }
     }
 }
@@ -675,6 +877,14 @@ pub struct GenOptions {
     /// Pin resolved against the FULL registry (name + model), if
     /// the request's model string is a pin.
     pub pin: Option<(String, String)>,
+    /// The OpenRouter catalog discovery result for this request,
+    /// when the host ran discovery (the filtered list from
+    /// `free_models_from_catalog`, WITHOUT the catch-all).
+    /// Generation swaps it into the openrouter lane's pool —
+    /// catch-all appended last — when the lane carries
+    /// `discover_models`. None (no discovery ran, or it failed)
+    /// leaves the seed pool in place: the lane never empties.
+    pub discovered_openrouter: Option<Vec<String>>,
 }
 
 /// One walk-plan entry: a lane in the generated config, or a
@@ -765,7 +975,11 @@ fn order_efficiency(st: &StateInner, mut lanes: Vec<LaneSpec>) -> Vec<LaneSpec> 
         let sb = st.eff_score(&b.name).unwrap_or(mean);
         sb.partial_cmp(&sa)
             .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.priority.cmp(&b.priority))
+            .then(
+                a.priority
+                    .partial_cmp(&b.priority)
+                    .unwrap_or(std::cmp::Ordering::Equal),
+            )
     });
     lanes
 }
@@ -905,6 +1119,10 @@ fn spec_to_lane(spec: &LaneSpec, models: Vec<String>) -> Lane {
         max_response_bytes: MAX_RESPONSE_BYTES,
         allow_http: false,
         abort_lane_on_429: spec.abort_lane_on_429,
+        // org-035 Lane gained `headers` (D6); LaneSpec carries no
+        // per-lane headers (KV headers ride the registry record
+        // only — the divergence named at KvLane), so empty here.
+        headers: vec![],
     }
 }
 
@@ -969,7 +1187,19 @@ pub fn generate(
     let mut lanes = vec![];
     let mut plan = vec![];
     let mut included = vec![];
-    for spec in ordered {
+    for mut spec in ordered {
+        // OpenRouter discovery (the JS attemptLane swap, at
+        // generation time): a supplied discovered pool replaces
+        // the seed pool, catch-all last. No discovery result —
+        // or an env override, which clears discover_models —
+        // leaves the spec's pool exactly as resolved.
+        if spec.discover_models {
+            if let Some(disc) = &opts.discovered_openrouter {
+                if !disc.is_empty() {
+                    spec.pool = Some(discovered_pool(disc));
+                }
+            }
+        }
         if spec.is_pool() {
             let models = order_models(st, &spec, now);
             if models.is_empty() {
@@ -1060,5 +1290,251 @@ pub fn parse_pin(model: &str, specs: &[LaneSpec]) -> Option<(String, String)> {
         Some((lane_name.to_string(), pinned.to_string()))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn env_with(pairs: &[(&str, &str)]) -> EnvMap {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// The JS focused-test fixture (test-discovery.mjs §1): one
+    /// valid model plus one exclusion of every kind.
+    fn js_filter_fixture() -> Value {
+        json!({"data": [
+            {"id": "acme/big:free", "pricing": {"prompt": "0", "completion": "0"},
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}},
+            {"id": "acme/paid:free", "pricing": {"prompt": "0.0001", "completion": "0"}},
+            {"id": "acme/nopricing:free"},
+            {"id": "acme/image:free", "pricing": {"prompt": "0", "completion": "0"},
+             "architecture": {"input_modalities": ["image"], "output_modalities": ["text"]}},
+            {"id": "acme/plain", "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "openrouter/free", "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "zeta/small:free", "pricing": {"prompt": "0", "completion": "0"}},
+        ]})
+    }
+
+    #[test]
+    fn filter_keeps_only_zero_priced_free_text_chat_models_sorted() {
+        assert_eq!(
+            free_models_from_catalog(&js_filter_fixture()),
+            Some(vec![
+                "acme/big:free".to_string(),
+                "zeta/small:free".to_string()
+            ])
+        );
+    }
+
+    #[test]
+    fn filter_rejects_priced_free_suffix() {
+        // Priced on prompt, on completion, and non-numeric: all out.
+        for pricing in [
+            json!({"prompt": "0.0001", "completion": "0"}),
+            json!({"prompt": "0", "completion": "0.5"}),
+            json!({"prompt": "free", "completion": "0"}),
+        ] {
+            let payload = json!({"data": [
+                {"id": "acme/paid:free", "pricing": pricing},
+            ]});
+            assert_eq!(free_models_from_catalog(&payload), None);
+        }
+    }
+
+    #[test]
+    fn filter_rejects_missing_pricing() {
+        // No pricing object, empty pricing, and half-stated
+        // pricing are all NOT proof of free.
+        for entry in [
+            json!({"id": "acme/none:free"}),
+            json!({"id": "acme/empty:free", "pricing": {}}),
+            json!({"id": "acme/half:free", "pricing": {"prompt": "0"}}),
+            json!({"id": "acme/null:free", "pricing": {"prompt": null, "completion": "0"}}),
+        ] {
+            let payload = json!({"data": [entry]});
+            assert_eq!(free_models_from_catalog(&payload), None);
+        }
+    }
+
+    #[test]
+    fn filter_rejects_non_text_and_catch_all_and_unusable_payloads() {
+        let payload = json!({"data": [
+            {"id": "acme/imgout:free", "pricing": {"prompt": "0", "completion": "0"},
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["image"]}},
+            {"id": "openrouter/free", "pricing": {"prompt": "0", "completion": "0"}},
+        ]});
+        assert_eq!(free_models_from_catalog(&payload), None);
+        assert_eq!(free_models_from_catalog(&json!(null)), None);
+        assert_eq!(free_models_from_catalog(&json!({})), None);
+        assert_eq!(free_models_from_catalog(&json!({"data": []})), None);
+    }
+
+    #[test]
+    fn filter_caps_pool_at_or_pool_max_sorted() {
+        let data: Vec<Value> = (0..12)
+            .map(|i| {
+                json!({"id": format!("m{:02}/x:free", i),
+                       "pricing": {"prompt": "0", "completion": "0"}})
+            })
+            .collect();
+        let got = free_models_from_catalog(&json!({"data": data})).unwrap();
+        assert_eq!(got.len(), OR_POOL_MAX);
+        assert_eq!(got.first().unwrap(), "m00/x:free");
+        assert_eq!(got.last().unwrap(), "m09/x:free");
+    }
+
+    /// Mirror of the JS `orDiscoveryDynamic` scenario at the
+    /// config-generation level: the fixture catalog invents
+    /// `acme/new-hotness:free` (in no static list); generation
+    /// with that discovery result puts it first in the
+    /// openrouter pool (sorted order), the priced `:free` model
+    /// is never in the pool, and the catch-all rides last.
+    #[test]
+    fn discovery_dynamic_fixture_drives_generated_pool() {
+        let catalog = json!({"data": [
+            {"id": "acme/new-hotness:free", "pricing": {"prompt": "0", "completion": "0"},
+             "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]}},
+            {"id": "acme/paid:free", "pricing": {"prompt": "0.001", "completion": "0"}},
+            {"id": "zeta/second:free", "pricing": {"prompt": "0", "completion": "0"}},
+        ]});
+        let discovered = free_models_from_catalog(&catalog).unwrap();
+        assert_eq!(
+            discovered,
+            vec![
+                "acme/new-hotness:free".to_string(),
+                "zeta/second:free".to_string()
+            ]
+        );
+
+        let env = env_with(&[("OPENROUTER_KEY", "k-test")]);
+        let specs = resolve_specs(&env, &[]);
+        let rs = crate::state::RouterState::new();
+        let mut st = rs.inner.lock().unwrap();
+        let gen = generate(
+            &specs,
+            &env,
+            &GenOptions {
+                fail_closed: false,
+                keyless_only: false,
+                stream: false,
+                lb_mode: "priority".to_string(),
+                pin: None,
+                discovered_openrouter: Some(discovered),
+            },
+            &mut st,
+            0,
+        );
+        let lane = gen
+            .config
+            .lanes
+            .iter()
+            .find(|l| l.name == "openrouter")
+            .expect("openrouter lane generated");
+        assert_eq!(
+            lane.models,
+            vec![
+                "acme/new-hotness:free".to_string(),
+                "zeta/second:free".to_string(),
+                "openrouter/free".to_string(),
+            ]
+        );
+        assert!(!lane.models.iter().any(|m| m == "acme/paid:free"));
+    }
+
+    #[test]
+    fn pool_precedence_override_then_discovered_then_seed() {
+        // Override wins outright: verbatim, no catch-all appended.
+        let env = env_with(&[("OPENROUTER_MODELS", "x/one, y/two")]);
+        assert_eq!(
+            resolve_openrouter_pool(&env, Some(vec!["d/one:free".to_string()])),
+            vec!["x/one".to_string(), "y/two".to_string()]
+        );
+        assert!(!openrouter_discovery_enabled(&env));
+
+        // Discovered next: catch-all appended last.
+        let env = env_with(&[]);
+        assert!(openrouter_discovery_enabled(&env));
+        assert_eq!(
+            resolve_openrouter_pool(&env, Some(vec!["d/one:free".to_string()])),
+            vec!["d/one:free".to_string(), "openrouter/free".to_string()]
+        );
+
+        // Seed last: failed (None) and empty (Some([])) discovery
+        // both fall back — the lane never empties.
+        let seed = openrouter_seed_pool();
+        assert_eq!(resolve_openrouter_pool(&env, None), seed);
+        assert_eq!(resolve_openrouter_pool(&env, Some(vec![])), seed);
+        assert_eq!(seed.len(), OPENROUTER_SEED_MODELS.len() + 1);
+        assert_eq!(seed.last().unwrap(), OPENROUTER_CATCH_ALL);
+    }
+
+    #[test]
+    fn spec_carries_seed_and_discovery_flag_unless_overridden() {
+        let env = env_with(&[]);
+        let specs = builtin_specs(&env);
+        let or = specs.iter().find(|l| l.name == "openrouter").unwrap();
+        assert_eq!(or.pool.as_ref().unwrap(), &openrouter_seed_pool());
+        assert!(or.discover_models);
+
+        let env = env_with(&[("OPENROUTER_MODELS", "x/one")]);
+        let specs = builtin_specs(&env);
+        let or = specs.iter().find(|l| l.name == "openrouter").unwrap();
+        assert_eq!(or.pool.as_ref().unwrap(), &vec!["x/one".to_string()]);
+        assert!(!or.discover_models);
+    }
+
+    #[test]
+    fn generation_without_discovery_keeps_seed_pool() {
+        let env = env_with(&[("OPENROUTER_KEY", "k-test")]);
+        let specs = resolve_specs(&env, &[]);
+        let rs = crate::state::RouterState::new();
+        let mut st = rs.inner.lock().unwrap();
+        let gen = generate(
+            &specs,
+            &env,
+            &GenOptions {
+                fail_closed: false,
+                keyless_only: false,
+                stream: false,
+                lb_mode: "priority".to_string(),
+                pin: None,
+                discovered_openrouter: None,
+            },
+            &mut st,
+            0,
+        );
+        let lane = gen
+            .config
+            .lanes
+            .iter()
+            .find(|l| l.name == "openrouter")
+            .unwrap();
+        assert_eq!(lane.models, openrouter_seed_pool());
+    }
+
+    #[test]
+    fn catalog_cache_ttl_discipline() {
+        let mut cache = OrCatalogCache::default();
+        assert_eq!(cache.fresh_pool(1_000), None); // never fetched: fetch due
+        cache.store(1_000, Some(vec!["a/b:free".to_string()]));
+        assert_eq!(
+            cache.fresh_pool(1_000 + OR_CATALOG_TTL_MS - 1),
+            Some(Some(vec![
+                "a/b:free".to_string(),
+                "openrouter/free".to_string()
+            ]))
+        );
+        assert_eq!(cache.fresh_pool(1_000 + OR_CATALOG_TTL_MS), None); // stale
+
+        // Failure: negative-cached for the short TTL only.
+        cache.store_failure(2_000);
+        assert_eq!(cache.fresh_pool(2_000 + OR_CATALOG_NEG_TTL_MS - 1), Some(None));
+        assert_eq!(cache.fresh_pool(2_000 + OR_CATALOG_NEG_TTL_MS), None);
     }
 }

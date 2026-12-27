@@ -142,6 +142,7 @@ const ENV_ALL = {
   NVIDIA_KEY: "k-nvidia",
   OPENROUTER_KEY: "k-or",
   SAMBANOVA_KEY: "k-sambanova",
+  CEREBRAS_KEY: "k-cerebras",
   GITHUB_MODELS_KEY: "k-github",
   // Deterministic lane order for the suite: the default weighted shuffle uses
   // Math.random(), which makes exact call-count assertions flaky by design.
@@ -205,6 +206,7 @@ const scenarios = {
         ["integrate.api.nvidia.com", r429("nvidia rate limit")],
         ["openrouter.ai", r429("openrouter rate limit")],
         ["api.sambanova.ai", r429("sambanova quota")],
+        ["api.cerebras.ai", r429("cerebras rate limit")],
         ["models.github.ai", r429("github models rate limit")],
         ["text.pollinations.ai", r429("pollinations busy")],
         ["api.kilo.ai", r429("kilo upstream 429")],
@@ -449,6 +451,7 @@ const scenarios = {
         ["integrate.api.nvidia.com", r429],
         ["openrouter.ai", r429],
         ["api.sambanova.ai", r429],
+        ["api.cerebras.ai", r429],
         ["models.github.ai", r429],
         ["text.pollinations.ai", { status: 200, json: openaiOk("pollinations to the rescue") }],
       ],
@@ -616,6 +619,7 @@ const scenarios = {
         ["integrate.api.nvidia.com", r429],
         ["openrouter.ai", r429],
         ["api.sambanova.ai", r429],
+        ["api.cerebras.ai", r429],
         ["models.github.ai", r429],
         ["text.pollinations.ai", { status: 200, json: openaiOk("must never be reached") }],
       ],
@@ -646,6 +650,7 @@ const scenarios = {
         ["integrate.api.nvidia.com", r429],
         ["openrouter.ai", r429],
         ["api.sambanova.ai", { status: 200, json: openaiOk("sambanova says hi") }],
+        ["api.cerebras.ai", r429],
         ["models.github.ai", r429],
         ["text.pollinations.ai", { status: 200, json: openaiOk("pollinations fallback hi") }],
       ],
@@ -1205,6 +1210,43 @@ const scenarios = {
   },
 
   /** (35) DeepSeek paid lane serves when lanes 1–7 throttle and DEEPSEEK_KEY is set. */
+  /** (36) Dynamic discovery: the catalog invents a free model that is in
+   *  NO static list; the openrouter lane must pick it up and serve with
+   *  it, with the catalog fetched exactly once across two requests. */
+  async orDiscoveryDynamic() {
+    const tried = [];
+    let catalogFetches = 0;
+    const catalog = {
+      data: [
+        { id: "acme/new-hotness:free", pricing: { prompt: "0", completion: "0" },
+          architecture: { input_modalities: ["text"], output_modalities: ["text"] } },
+        { id: "acme/paid:free", pricing: { prompt: "0.001", completion: "0" } },
+        { id: "zeta/second:free", pricing: { prompt: "0", completion: "0" } },
+      ],
+    };
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u === "https://openrouter.ai/api/v1/models") {
+        catalogFetches++;
+        return new Response(JSON.stringify(catalog), { status: 200 });
+      }
+      if (!u.includes("openrouter.ai")) {
+        return new Response(JSON.stringify({ error: { message: "t" } }),
+          { status: 429, headers: { "retry-after": "5" } });
+      }
+      const m = JSON.parse(init.body).model;
+      tried.push(m);
+      return new Response(JSON.stringify(openaiOk("discovered serves", m)), { status: 200 });
+    };
+    const worker = await loadWorker();
+    const res1 = await postChat(worker, ENV_ALL);
+    await res1.json();
+    const first = { xLane: res1.headers.get("x-lane"), xModel: res1.headers.get("x-model") };
+    const res2 = await postChat(worker, ENV_ALL);
+    await res2.json();
+    return { first, tried, catalogFetches, status2: res2.status };
+  },
+
   async deepseekServes() {
     const calls = [];
     const bodies = [];
@@ -1463,6 +1505,34 @@ const scenarios = {
     };
   },
 
+  /** Cerebras lane (2026-11-24): pin cerebras/gpt-oss-120b → only the
+   * cerebras lane is attempted, keyed with CEREBRAS_KEY, model passed through. */
+  async cerebrasPin() {
+    const hosts = [];
+    const tried = [];
+    let authSeen = null;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      hosts.push(hostOf(u));
+      if (!u.includes("api.cerebras.ai")) {
+        return new Response(JSON.stringify(openaiOk("WRONG LANE")), { status: 200 });
+      }
+      authSeen = (init.headers && (init.headers.Authorization || init.headers.authorization)) || null;
+      const m = JSON.parse(init.body).model;
+      tried.push(m);
+      return new Response(JSON.stringify(openaiOk("cerebras ok", m)), { status: 200 });
+    };
+    const worker = await loadWorker();
+    const body = { model: "cerebras/gpt-oss-120b", messages: [{ role: "user", content: "ping" }], max_tokens: 32 };
+    const res = await postChat(worker, ENV_ALL, body);
+    const j = await res.json();
+    return {
+      status: res.status, xLane: res.headers.get("x-lane"),
+      xPinned: res.headers.get("x-model-pinned"), xSubstituted: res.headers.get("x-model-substituted"),
+      content: j?.choices?.[0]?.message?.content ?? null, hosts, tried, authSeen,
+    };
+  },
+
   /** Model pin failure is LOUD (2026-11-23): pinned model 500s, other lanes
    * would serve — the router must 502 with the pin named, never substitute. */
   async nimPinFailsLoud() {
@@ -1499,6 +1569,156 @@ const scenarios = {
       xServed: res.headers.get("x-model-served"),
       xSubstituted: res.headers.get("x-model-substituted"),
       xPinned: res.headers.get("x-model-pinned"),
+    };
+  },
+
+  /** (50) Quota-exhaustion detector, white-box: the exact header shapes
+   * from the 2026-11-27 upstream watch. OVH's real 429 (remaining-year 0,
+   * retry-after 2920151 ≈ 34 days) must mark down for the full window;
+   * llm7's transient 429 (retry-after 545) must NOT mark at all. */
+  async quotaExhaustionUnit() {
+    const mod = await loadWorkerFull();
+    const qx = (h) => mod.quotaExhaustion(new Headers(h));
+    const nowS = Math.floor(Date.now() / 1000);
+    const resetCase = qx({ "ratelimit-reset": String(nowS + 7200) });
+    return {
+      ovhFull: qx({
+        "retry-after": "2920151",
+        "x-ratelimit-limit-year": "1",
+        "x-ratelimit-remaining-year": "0",
+      }),
+      llm7Transient: qx({ "retry-after": "545" }),
+      longRetryAfterOnly: qx({ "retry-after": "7200" }),
+      atThreshold: qx({ "retry-after": "3600" }),
+      justOverThreshold: qx({ "retry-after": "3601" }),
+      remainingYearNoRetryAfter: qx({ "x-ratelimit-remaining-year": "0" }),
+      remainingMonthZero: qx({ "x-ratelimit-remaining-month": "0", "retry-after": "100" }),
+      remainingYearLeft: qx({ "x-ratelimit-remaining-year": "5", "retry-after": "5" }),
+      resetEpochLong: resetCase ? resetCase.downSec : null,
+      resetEpochShort: qx({ "ratelimit-reset": String(nowS + 45) }),
+      noHeaders: qx({}),
+      nullHeaders: mod.quotaExhaustion(null),
+    };
+  },
+
+  /** (51) OVH-shaped exhaustion end-to-end: first chat learns the mark
+   * (ovh attempted once, llm7 serves), health reports ovh quota-down and
+   * NOT healthy with the ~34-day remainder, and a second chat skips ovh
+   * entirely (skip reason "quota-down", zero further ovh calls). */
+  async quotaDownOvh() {
+    const calls = [];
+    const env = { ROUTER_KEY: "k-router", LB_MODE: "priority" }; // keyless lanes only
+    globalThis.fetch = mockFetchFactory(
+      [
+        ["text.pollinations.ai", { status: 429, headers: { "retry-after": "5" }, json: { error: { message: "busy" } } }],
+        ["api.kilo.ai", { status: 429, headers: { "retry-after": "5" }, json: { error: { message: "busy" } } }],
+        ["ovh.net", {
+          status: 429,
+          headers: {
+            "retry-after": "2920151",
+            "x-ratelimit-limit-year": "1",
+            "x-ratelimit-remaining-year": "0",
+          },
+          json: { error: { message: "API rate limit exceeded" } },
+        }],
+        ["api.llm7.io", { status: 200, json: openaiOk("llm7 ok") }],
+      ],
+      calls
+    );
+    const worker = await loadWorker();
+    const r1 = await postChat(worker, env);
+    await r1.json();
+    const ovhCallsAfterFirst = calls.filter((u) => u.includes("ovh.net")).length;
+    const r2 = await postChat(worker, env);
+    await r2.json();
+    const hres = await authedGet(worker, env, "/health");
+    const h = await hres.json();
+    const ovh = h?.lanes?.ovh ?? {};
+    return {
+      status1: r1.status,
+      status2: r2.status,
+      xLane1: r1.headers.get("x-lane"),
+      xLane2: r2.headers.get("x-lane"),
+      ovhCallsAfterFirst,
+      ovhCallsTotal: calls.filter((u) => u.includes("ovh.net")).length,
+      healthy: ovh.healthy ?? null,
+      quotaDown: ovh.quotaDown ?? null,
+      quotaDownSecsRemaining: ovh.quotaDownSecsRemaining ?? null,
+      quotaReason: ovh.quotaReason ?? null,
+      quotaSkips: ovh.skips?.["quota-down"] ?? 0,
+      llm7Healthy: h?.lanes?.llm7?.healthy ?? null,
+    };
+  },
+
+  /** (52) llm7-shaped transient 429 (retry-after 545, no quota headers):
+   * the lane cools down as before but is NEVER marked quota-down — a
+   * ~9-minute rolling allowance must not hard-disable the lane. */
+  async transient429Llm7() {
+    const calls = [];
+    const env = { ROUTER_KEY: "k-router", LB_MODE: "priority" }; // keyless lanes only
+    globalThis.fetch = mockFetchFactory(
+      [
+        ["text.pollinations.ai", { status: 429, headers: { "retry-after": "5" }, json: { error: { message: "busy" } } }],
+        ["api.kilo.ai", { status: 429, headers: { "retry-after": "5" }, json: { error: { message: "busy" } } }],
+        ["ovh.net", { status: 429, headers: { "retry-after": "5" }, json: { error: { message: "busy" } } }],
+        ["api.llm7.io", {
+          status: 429,
+          headers: { "retry-after": "545" },
+          json: { error: { message: "quota_exceeded: free token allowance reached, retry in 545 seconds" } },
+        }],
+      ],
+      calls
+    );
+    const worker = await loadWorker();
+    const res = await postChat(worker, env);
+    await res.json();
+    const hres = await authedGet(worker, env, "/health");
+    const h = await hres.json();
+    const llm7 = h?.lanes?.llm7 ?? {};
+    return {
+      status: res.status,
+      quotaDown: llm7.quotaDown ?? null,
+      quotaDownSecsRemaining: llm7.quotaDownSecsRemaining ?? null,
+      inCooldown: llm7.inCooldown ?? null,
+      healthy: llm7.healthy ?? null,
+      lastError: llm7.lastError ?? null,
+    };
+  },
+
+  /** (53) Evidence-dead invariant, isolated: pollinations racks up 3
+   * fails / 0 successes via 1s-retry-after 429s; once the short cooldown
+   * lapses the lane is NOT in cooldown and IS configured — so if health
+   * ever reports it healthy, evidenceDead is not being honored. */
+  async evidenceDeadNotHealthy() {
+    const calls = [];
+    const env = { ROUTER_KEY: "k-router", LB_MODE: "priority" }; // keyless lanes only
+    const r429 = { status: 429, headers: { "retry-after": "1" }, json: { error: { message: "busy" } } };
+    globalThis.fetch = mockFetchFactory(
+      [
+        ["text.pollinations.ai", r429],
+        ["api.kilo.ai", r429],
+        ["ovh.net", r429],
+        ["api.llm7.io", r429],
+      ],
+      calls
+    );
+    const worker = await loadWorker();
+    const sleep = (ms) => new Promise((res) => setTimeout(res, ms));
+    for (let round = 0; round < 3; round++) {
+      if (round > 0) await sleep(1400); // let the 1s (±25% jitter) cooldowns lapse
+      const res = await postChat(worker, env);
+      await res.json();
+    }
+    await sleep(1400); // final cooldown lapses before the health read
+    const hres = await authedGet(worker, env, "/health");
+    const h = await hres.json();
+    const p = h?.lanes?.pollinations ?? {};
+    return {
+      success: p.success ?? null,
+      fail: p.fail ?? null,
+      evidenceDead: p.evidenceDead ?? null,
+      inCooldown: p.inCooldown ?? null,
+      healthy: p.healthy ?? null,
     };
   },
 
@@ -1552,11 +1772,13 @@ if (SCENARIO) {
 const tests = [
   {
     name: "all429",
-    note: "all 12 attempted lanes 429 → 429 (honest back-off signal, not 502); openrouter rotates its 5-model pool so 16 upstream attempts",
+    note: "all 13 attempted lanes 429 → 429 (honest back-off signal, not 502); openrouter rotates its 5-model pool so 17 upstream attempts",
     check(r) {
       assert.equal(r.status, 429, `expected 429, got ${r.status}`);
       assert.ok(r.retryAfter, "expected a retry-after header on all-429");
-      assert.equal(r.numCalls, 16, `expected 16 upstream attempts (12 lanes, openrouter x5), got ${r.numCalls}`);
+      // 17 lane attempts + 1 OpenRouter catalog discovery fetch (2026-11-27:
+      // the free pool is discovered lazily on the lane's first attempt).
+      assert.equal(r.numCalls, 18, `expected 17 upstream attempts (13 lanes, openrouter x5) + 1 catalog discovery, got ${r.numCalls}`);
       for (const h of [
         "generativelanguage.googleapis.com",
         "api.groq.com",
@@ -1565,6 +1787,7 @@ const tests = [
         "integrate.api.nvidia.com",
         "openrouter.ai",
         "api.sambanova.ai",
+        "api.cerebras.ai",
         "models.github.ai",
         "text.pollinations.ai",
         "api.kilo.ai",
@@ -1572,7 +1795,7 @@ const tests = [
         "api.llm7.io",
       ])
         assert.ok(r.hosts.includes(h), `lane never attempted: ${h}`);
-      assert.ok(Array.isArray(r.failures) && r.failures.length === 12, "expected 12 recorded failures");
+      assert.ok(Array.isArray(r.failures) && r.failures.length === 13, "expected 13 recorded failures");
       assert.ok(
         (r.message || "").includes("rate-limited"),
         `expected rate-limited message, got: ${r.message}`
@@ -1616,10 +1839,10 @@ const tests = [
   },
   {
     name: "health",
-    note: "/health lists all 13 lanes, tiers + fragmentsOnly flagged",
+    note: "/health lists all 14 lanes, tiers + fragmentsOnly flagged",
     check(r) {
       assert.equal(r.status, 200, `expected 200, got ${r.status}`);
-      assert.deepEqual(r.laneNames, ["deepseek", "gemini", "github-models", "groq", "kilo", "llm7", "mistral", "nvidia", "openrouter", "ovh", "pollinations", "sambanova", "zai"]);
+      assert.deepEqual(r.laneNames, ["cerebras", "deepseek", "gemini", "github-models", "groq", "kilo", "llm7", "mistral", "nvidia", "openrouter", "ovh", "pollinations", "sambanova", "zai"]);
       assert.ok(
         Object.entries(r.configured).every(([k, v]) => v === true || k === "deepseek"),
         "all lanes except deepseek (no key in test env) should report configured=true"
@@ -1627,10 +1850,10 @@ const tests = [
       assert.equal(r.configured.deepseek, false, "deepseek without DEEPSEEK_KEY must report configured=false");
       assert.deepEqual(
         Object.values(r.priorities).sort((a, b) => a - b),
-        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13],
-        "lane priorities should be 1..13"
+        [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14],
+        "lane priorities should be 1..14"
       );
-      for (const k of ["gemini", "groq", "mistral", "zai", "nvidia", "openrouter", "sambanova", "deepseek"])
+      for (const k of ["gemini", "groq", "mistral", "zai", "nvidia", "openrouter", "sambanova", "deepseek", "cerebras"])
         assert.equal(r.tiers[k], "keyed", `${k} should be tier=keyed`);
       for (const k of ["pollinations", "kilo", "ovh", "llm7"]) {
         assert.equal(r.tiers[k], "keyless", `${k} should be tier=keyless`);
@@ -1650,8 +1873,8 @@ const tests = [
       assert.equal(r.numCalls, 1, `only the keyless lane should be attempted (got ${r.numCalls})`);
       assert.ok(r.hosts[0].includes("text.pollinations.ai"), "first attempt should be pollinations");
       assert.equal(r.healthStatus, 200, "health must still work with no keys");
-      assert.deepEqual(r.healthLaneNames, ["deepseek", "gemini", "github-models", "groq", "kilo", "llm7", "mistral", "nvidia", "openrouter", "ovh", "pollinations", "sambanova", "zai"]);
-      for (const k of ["gemini", "groq", "mistral", "zai", "nvidia", "openrouter", "sambanova", "deepseek", "github-models"])
+      assert.deepEqual(r.healthLaneNames, ["cerebras", "deepseek", "gemini", "github-models", "groq", "kilo", "llm7", "mistral", "nvidia", "openrouter", "ovh", "pollinations", "sambanova", "zai"]);
+      for (const k of ["gemini", "groq", "mistral", "zai", "nvidia", "openrouter", "sambanova", "deepseek", "cerebras", "github-models"])
         assert.equal(r.healthConfigured[k], false, `${k} should report configured=false without key`);
       for (const k of ["pollinations", "kilo", "ovh", "llm7"])
         assert.equal(r.healthConfigured[k], true, `${k} is keyless: always configured`);
@@ -1708,13 +1931,13 @@ const tests = [
 
   {
     name: "keylessFallback",
-    note: "all 8 keyed 429 → keyless tier (pollinations) serves; openrouter rotates 5 models first",
+    note: "all 9 keyed 429 → keyless tier (pollinations) serves; openrouter rotates 5 models first",
     check(r) {
       assert.equal(r.status, 200, `expected 200, got ${r.status}`);
       assert.equal(r.xLane, "pollinations", `expected x-lane=pollinations, got ${r.xLane}`);
       assert.equal(r.content, "pollinations to the rescue");
-      assert.equal(r.numCalls, 13, `expected 12 keyed attempts (openrouter x5) + 1 keyless, got ${r.numCalls}`);
-      assert.ok(r.hosts[12].includes("text.pollinations.ai"), "13th attempt should be pollinations");
+      assert.equal(r.numCalls, 15, `expected 13 keyed attempts (openrouter x5) + 1 keyless + 1 catalog discovery, got ${r.numCalls}`);
+      assert.ok(r.hosts[14].includes("text.pollinations.ai"), "15th attempt should be pollinations (catalog discovery is attempt 1)");
     },
   },
   {
@@ -1785,9 +2008,9 @@ const tests = [
     note: "x-fail-closed → keyless lanes skipped, 429 (all keyed throttled), no leak to anonymous pools",
     check(r) {
       assert.equal(r.status, 429, `expected 429, got ${r.status}`);
-      assert.equal(r.numCalls, 12, `expected 12 keyed attempts (openrouter x5), got ${r.numCalls}`);
+      assert.equal(r.numCalls, 14, `expected 13 keyed attempts (openrouter x5) + 1 catalog discovery, got ${r.numCalls}`);
       assert.equal(r.keylessAttempted, false, "keyless lanes must NOT be attempted when fail-closed");
-      assert.ok(Array.isArray(r.failures) && r.failures.length === 8, "expected 8 recorded failures");
+      assert.ok(Array.isArray(r.failures) && r.failures.length === 9, "expected 9 recorded failures");
     },
   },
   {
@@ -1830,6 +2053,20 @@ const tests = [
     },
   },
   {
+    name: "orDiscoveryDynamic",
+    note: "openrouter pool is DISCOVERED from the provider catalog: an invented catalog-only free model serves; priced :free excluded; catalog fetched once (cached)",
+    check(r) {
+      assert.equal(r.first.xLane, "openrouter", `expected x-lane=openrouter, got ${r.first.xLane}`);
+      assert.equal(r.first.xModel, "acme/new-hotness:free",
+        `catalog-only model must serve first (sorted pool), got ${r.first.xModel}`);
+      assert.ok(!r.tried.includes("acme/paid:free"), "priced :free model must never be attempted");
+      assert.ok(r.tried.every((m) => ["acme/new-hotness:free", "zeta/second:free", "openrouter/free"].includes(m)),
+        `only discovered models + catch-all may be attempted, tried: ${r.tried}`);
+      assert.equal(r.catalogFetches, 1, `catalog must be fetched exactly once across 2 requests, got ${r.catalogFetches}`);
+      assert.equal(r.status2, 200, `second request must serve from the cached pool, got ${r.status2}`);
+    },
+  },
+  {
     name: "deepseekServes",
     note: "lanes 1–7 throttled → deepseek (paid lane 8) serves with DEEPSEEK_KEY",
     check(r) {
@@ -1838,8 +2075,8 @@ const tests = [
       assert.equal(r.xModel, "deepseek-flash", `expected x-model=deepseek-flash, got ${r.xModel}`);
       assert.equal(r.content, "deepseek says hi");
       assert.deepEqual(r.dsModels, ["deepseek-flash"]);
-      // 5 (lanes 1–5) + 5 (openrouter pool) + 1 (sambanova) + 1 (deepseek)
-      assert.equal(r.numCalls, 12, `expected 12 attempts, got ${r.numCalls}`);
+      // 5 (lanes 1–5) + 1 (openrouter catalog discovery) + 5 (openrouter pool) + 1 (sambanova) + 1 (deepseek)
+      assert.equal(r.numCalls, 13, `expected 13 attempts, got ${r.numCalls}`);
     },
   },
   {
@@ -1849,12 +2086,12 @@ const tests = [
       assert.equal(r.aStatus, 200, `phase A: expected 200, got ${r.aStatus}`);
       assert.equal(r.aLane, "sambanova", `phase A: expected x-lane=sambanova, got ${r.aLane}`);
       assert.equal(r.aContent, "sambanova says hi");
-      assert.equal(r.aCalls, 11, `phase A: expected 11 attempts (lanes 1–7, openrouter x5), got ${r.aCalls}`);
-      assert.ok(r.aHosts[10].includes("api.sambanova.ai"), "phase A 11th attempt should be sambanova");
+      assert.equal(r.aCalls, 12, `phase A: expected 12 attempts (lanes 1–7, openrouter x5, + 1 catalog discovery), got ${r.aCalls}`);
+      assert.ok(r.aHosts[11].includes("api.sambanova.ai"), "phase A 12th attempt should be sambanova");
       assert.equal(r.bStatus, 200, `phase B: expected 200, got ${r.bStatus}`);
       assert.equal(r.bLane, "pollinations", `phase B: expected x-lane=pollinations, got ${r.bLane}`);
       assert.equal(r.bContent, "pollinations fallback hi");
-      assert.equal(r.totalCalls, 13, `phase B: expected 2 more attempts (github-models 429, then pollinations; lanes 1–6 + openrouter models in 5s 429-cooldown from phase A), got ${r.totalCalls} total`);
+      assert.equal(r.totalCalls, 15, `phase B: expected 3 more attempts (cerebras 429, github-models 429, then pollinations; lanes 1–6 + openrouter models in 5s 429-cooldown from phase A), got ${r.totalCalls} total`);
       assert.ok(
         (r.sambanovaSkips || {})["no-key"] >= 1,
         "sambanova should record a no-key skip when SAMBANOVA_KEY is absent"
@@ -2166,6 +2403,20 @@ const tests = [
     },
   },
   {
+    name: "cerebrasPin",
+    note: "pin cerebras/gpt-oss-120b → only api.cerebras.ai attempted, Bearer CEREBRAS_KEY sent, no substitution",
+    check(r) {
+      assert.equal(r.status, 200, `status ${r.status}`);
+      assert.equal(r.content, "cerebras ok", `content ${r.content}`);
+      assert.equal(r.xLane, "cerebras", `x-lane ${r.xLane}`);
+      assert.equal(r.xPinned, "gpt-oss-120b", `x-model-pinned ${r.xPinned}`);
+      assert.equal(r.xSubstituted, null, `x-model-substituted should be absent, got ${r.xSubstituted}`);
+      assert.deepEqual(r.tried, ["gpt-oss-120b"], `tried ${JSON.stringify(r.tried)}`);
+      assert.deepEqual(r.hosts, ["api.cerebras.ai"], `hosts ${JSON.stringify(r.hosts)}`);
+      assert.equal(r.authSeen, "Bearer k-cerebras", `lane must send the configured key, got ${r.authSeen}`);
+    },
+  },
+  {
     name: "nimPinFailsLoud",
     note: "pinned model 500s → 502 naming the pin; no other lane is attempted even though they would serve",
     check(r) {
@@ -2184,6 +2435,66 @@ const tests = [
       assert.equal(r.xServed, "nvidia/nemotron-3.5-bolt-e4b", `x-model-served ${r.xServed}`);
       assert.equal(r.xSubstituted, "true", `x-model-substituted ${r.xSubstituted}`);
       assert.equal(r.xPinned, null, `x-model-pinned should be absent, got ${r.xPinned}`);
+    },
+  },
+  {
+    name: "quotaExhaustionUnit",
+    note: "quota detector: OVH remaining-year 0 + retry-after 2920151 → down 2920151s; llm7 retry-after 545 → null (transient); threshold boundary 3600 null / 3601 marks; remaining-month 0 marks; ratelimit-reset epoch +2h marks, +45s does not",
+    check(r) {
+      assert.equal(r.ovhFull?.downSec, 2920151, `ovhFull ${JSON.stringify(r.ovhFull)}`);
+      assert.ok((r.ovhFull?.reason || "").includes("remaining-year"), `ovhFull reason ${r.ovhFull?.reason}`);
+      assert.equal(r.llm7Transient, null, `llm7 545s retry-after must stay transient, got ${JSON.stringify(r.llm7Transient)}`);
+      assert.equal(r.longRetryAfterOnly?.downSec, 7200, `retry-after 7200 alone must mark, got ${JSON.stringify(r.longRetryAfterOnly)}`);
+      assert.equal(r.atThreshold, null, "retry-after exactly 3600 must NOT mark (threshold is exceeds)");
+      assert.equal(r.justOverThreshold?.downSec, 3601, `retry-after 3601 must mark, got ${JSON.stringify(r.justOverThreshold)}`);
+      assert.equal(r.remainingYearNoRetryAfter?.downSec, 86400, `remaining-year 0 without retry-after → 24h recheck, got ${JSON.stringify(r.remainingYearNoRetryAfter)}`);
+      assert.equal(r.remainingMonthZero?.downSec, 100, `remaining-month 0 marks, duration follows retry-after, got ${JSON.stringify(r.remainingMonthZero)}`);
+      assert.equal(r.remainingYearLeft, null, "remaining-year 5 + short retry-after must NOT mark");
+      assert.ok(r.resetEpochLong >= 7190 && r.resetEpochLong <= 7200, `ratelimit-reset +2h must mark ~7200, got ${r.resetEpochLong}`);
+      assert.equal(r.resetEpochShort, null, "ratelimit-reset +45s must NOT mark");
+      assert.equal(r.noHeaders, null, "no quota headers → null");
+      assert.equal(r.nullHeaders, null, "null headers → null");
+    },
+  },
+  {
+    name: "quotaDownOvh",
+    note: "OVH exhaustion end-to-end: ovh attempted exactly once across two chats, health shows quotaDown=true, healthy=false, ~34d remaining, reason names remaining-year; second chat skips ovh (quota-down) and llm7 serves both times",
+    check(r) {
+      assert.equal(r.status1, 200, `first chat status ${r.status1}`);
+      assert.equal(r.status2, 200, `second chat status ${r.status2}`);
+      assert.equal(r.xLane1, "llm7", `first chat served by ${r.xLane1}`);
+      assert.equal(r.xLane2, "llm7", `second chat served by ${r.xLane2}`);
+      assert.equal(r.ovhCallsAfterFirst, 1, `ovh should be attempted once on first chat, got ${r.ovhCallsAfterFirst}`);
+      assert.equal(r.ovhCallsTotal, 1, `ovh must NOT be attempted again while quota-down, got ${r.ovhCallsTotal} total calls`);
+      assert.equal(r.quotaDown, true, "health must report ovh quotaDown=true");
+      assert.equal(r.healthy, false, "health must NOT report a quota-down lane healthy");
+      assert.ok(r.quotaDownSecsRemaining > 2_900_000, `quota-down remainder should be ~2920151s, got ${r.quotaDownSecsRemaining}`);
+      assert.ok((r.quotaReason || "").includes("remaining-year"), `quotaReason should name the evidence, got ${r.quotaReason}`);
+      assert.ok(r.quotaSkips >= 1, `second chat should record a quota-down skip, got ${r.quotaSkips}`);
+      assert.equal(r.llm7Healthy, true, "the serving lane stays healthy");
+    },
+  },
+  {
+    name: "transient429Llm7",
+    note: "llm7 transient 429 (retry-after 545): ordinary cooldown applies (inCooldown, not healthy while cooling) but quotaDown stays false and no quota-exhausted error is recorded — the lane is not hard-disabled",
+    check(r) {
+      assert.equal(r.status, 429, `all lanes 429 → honest 429, got ${r.status}`);
+      assert.equal(r.quotaDown, false, `transient 429 must NOT mark quota-down, got ${r.quotaDown}`);
+      assert.equal(r.quotaDownSecsRemaining, 0, `no quota-down remainder for a transient 429, got ${r.quotaDownSecsRemaining}`);
+      assert.equal(r.inCooldown, true, "the 545s cooldown still applies");
+      assert.equal(r.healthy, false, "not healthy while cooling down (existing semantics)");
+      assert.ok(!(r.lastError || "").includes("quota exhausted"), `lastError must not claim exhaustion, got ${r.lastError}`);
+    },
+  },
+  {
+    name: "evidenceDeadNotHealthy",
+    note: "evidence-dead invariant isolated: 3 fails / 0 successes, cooldown lapsed, lane configured → evidenceDead=true and healthy=false (evidenceDead alone decides the verdict)",
+    check(r) {
+      assert.equal(r.success, 0, `expected 0 successes, got ${r.success}`);
+      assert.equal(r.fail, 3, `expected 3 fails, got ${r.fail}`);
+      assert.equal(r.evidenceDead, true, `lane must be evidence-dead, got ${r.evidenceDead}`);
+      assert.equal(r.inCooldown, false, `cooldown must have lapsed for this isolation, got inCooldown=${r.inCooldown}`);
+      assert.equal(r.healthy, false, "an evidence-dead lane must never report healthy");
     },
   },
 ];

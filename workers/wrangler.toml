@@ -16,5 +16,8 @@ id = "12bdef850f5642f793fafebd1afe06bb"
 # DENSE pick only — the lane carries an 8-model pool and selects per
 # request by size (dense → 550b, small → bolt-e4b, medium → laguna-xs,
 # vision → super-vl). NVIDIA_MODELS (secret) replaces the whole pool.
-# Other lane keys (GEMINI_KEY, GROQ_KEY, MISTRAL_KEY, etc.) are NOT set;
-# setting them is Zack's call (secret freeze).
+# Lane-key secrets actually set (verified via API 2026-11-24): GEMINI_KEY,
+# MISTRAL_KEY, NVIDIA_KEY, OPENROUTER_KEY (+ *_MODEL overrides, ROUTER_KEY).
+# NOT set: GROQ_KEY, ZAI_KEY, SAMBANOVA_KEY, DEEPSEEK_KEY, GITHUB_MODELS_KEY,
+# CEREBRAS_KEY (lane added 2026-11-24, verified 1000 RPM upstream). Setting a
+# lane key is Zack's call (secret freeze).

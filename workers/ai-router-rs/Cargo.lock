@@ -627,6 +627,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ref-common"
+version = "1.0.0"
+dependencies = [
+ "js-sys",
+ "ref-https-transport",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ref-credential-broker"
 version = "1.0.0"
 dependencies = [
@@ -670,6 +680,7 @@ dependencies = [
  "hex",
  "js-sys",
  "ref-breaker-quota",
+ "ref-common",
  "ref-credential-broker",
  "ref-https-transport",
  "serde",

@@ -17,6 +17,66 @@ pub fn js_json(status: u16, value: &Value) -> ShellResponse {
     ShellResponse::raw_json(status, value)
 }
 
+/// A JSON number the way JS renders it (D12): integral floats
+/// print without a decimal point (1, 50), fractional values keep
+/// their fraction (50.5). Used for lane priority, which is a
+/// float end-to-end in the JS worker.
+pub fn js_num(v: f64) -> Value {
+    if v.fract() == 0.0 && v.abs() < 9_007_199_254_740_992.0 {
+        Value::from(v as i64)
+    } else {
+        Value::from(v)
+    }
+}
+
+/// The JS transport-failure tail shapes (D10), composed exactly
+/// as ai-router.js composes them in attemptModel's catch:
+/// `timeout after {ms}ms` for a lane timeout / abort, and
+/// `network: {msg}` for every other transport failure. The port
+/// classifies org-026's TransportError onto these two shapes:
+/// Timeout maps to the first (with the lane's timeout), every
+/// other variant to the second with the message JS would have
+/// surfaced (the error's own message text, prefix-stripped).
+pub fn js_transport_tail(err: &ref_https_transport::TransportError, timeout_ms: u64) -> String {
+    use ref_https_transport::TransportError as TE;
+    match err {
+        TE::Timeout => format!("timeout after {timeout_ms}ms"),
+        TE::Network(m) => format!("network: {m}"),
+        TE::Tls(m) => format!("network: {m}"),
+        TE::InvalidRequest(m) => format!("network: {m}"),
+        TE::InsecureScheme(m) => format!("network: {m}"),
+        TE::Unsupported(m) => format!("network: {m}"),
+    }
+}
+
+/// Normalize an org-035 transport message (the Display of
+/// org-026's TransportError, as recorded in AttemptOutcome) onto
+/// the JS tail shapes. The timeout shape needs the lane's
+/// configured timeout; AttemptOutcome does not carry it, so the
+/// caller passes the attempt's measured latency — for a real
+/// timeout the two coincide (the transport aborts at the
+/// deadline), and the stub transport never produces Timeout.
+/// Every other org-026 wording maps to `network: {msg}` with the
+/// `https-transport: ` prefix stripped, matching what the JS
+/// surfaces from fetch's error message.
+pub fn normalize_transport_tail(message: &str, latency_ms: u64) -> String {
+    if message == "https-transport: timeout" {
+        return format!("timeout after {latency_ms}ms");
+    }
+    for prefix in [
+        "https-transport: network failure: ",
+        "https-transport: TLS failure: ",
+        "https-transport: invalid request: ",
+        "https-transport: unsupported: ",
+        "https-transport: refusing plain http (allow_http not set): ",
+    ] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            return format!("network: {rest}");
+        }
+    }
+    format!("network: {message}")
+}
+
 /// The JS `err()` helper: `{error: {message, type: "router_error"}}`.
 pub fn js_err(status: u16, message: &str) -> ShellResponse {
     js_json(

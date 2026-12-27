@@ -1,7 +1,7 @@
 # ai-router — free-tier AI failover router (Cloudflare Worker)
 
 OpenAI-compatible `POST /v1/chat/completions` endpoint that fans out across
-**thirteen** free inference lanes with automatic failover: 9 keyed lanes, then a
+**fourteen** free inference lanes with automatic failover: 10 keyed lanes, then a
 4-lane **keyless tier** that needs no signup at all.
 
 | # | Lane | Free deal (verified Oct 2026) | Why this position |
@@ -13,9 +13,10 @@ OpenAI-compatible `POST /v1/chat/completions` endpoint that fans out across
 | 5 | NVIDIA NIM (build.nvidia.com) | ~10K req/day, no card, inference-only | Extra free lane, OpenAI-compatible |
 | 6 | OpenRouter `:free` | 50 req/day (1K/day after one-time $10 credit) | Keyed failover + model variety |
 | 7 | SambaNova Cloud (api.sambanova.ai) | 200K tokens/day/model, no card, fast | Extra free lane, OpenAI-compatible. **OPTIONAL** — router works without it. Training policy unverified: bulk work OK, keep most-sensitive PII on verified friend lanes |
-| 8 | GitHub Models (models.github.ai) | free tier for every GitHub user, PAT with Models permission | OpenAI-compatible, Microsoft-hosted. **OPTIONAL** — router works without it. Dormant until `GITHUB_MODELS_KEY` is set. |
+| 9 | Cerebras Inference Cloud (api.cerebras.ai) | **1000 RPM / 500K TPM** verified 2026-11-24 — highest ceiling in the estate, no card | Capacity lane: huge verified headroom behind `gpt-oss-120b`. Dormant until `CEREBRAS_KEY` is set. |
+| 10 | GitHub Models (models.github.ai) | free tier for every GitHub user, PAT with Models permission | OpenAI-compatible, Microsoft-hosted. **OPTIONAL** — router works without it. Dormant until `GITHUB_MODELS_KEY` is set. |
 
-## Keyless tier (priorities 10–13) — FRAGMENTS-ONLY
+## Keyless tier (priorities 11–14) — FRAGMENTS-ONLY
 
 Tried only after ALL keyed lanes fail or are unconfigured. **Zero signup,
 zero keys.** Every lane verified live Oct 2026
@@ -54,6 +55,7 @@ npx wrangler secret put ZAI_KEY       # optional lane
 npx wrangler secret put NVIDIA_KEY
 npx wrangler secret put OPENROUTER_KEY
 npx wrangler secret put SAMBANOVA_KEY # optional lane
+npx wrangler secret put CEREBRAS_KEY  # capacity lane (1000 RPM verified)
 npx wrangler secret put GITHUB_MODELS_KEY # optional lane (free GitHub PAT, Models permission)
 npx wrangler deploy
 ```

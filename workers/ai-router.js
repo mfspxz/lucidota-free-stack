@@ -173,6 +173,19 @@ const MAX_BODY_BYTES = 1_048_576; // 1MB hard cap, enforced on the byte stream
 const BREAKER_FAILS = 3; // consecutive 5xx/timeout/network failures to open
 const BREAKER_BACKOFF_S = [30, 60, 120, 300]; // escalating, indexed by openCount
 const COOLDOWN_JITTER = 0.25; // ±25%
+/* Long-window quota exhaustion (2026-11-27): a 429 whose retry-after runs
+ * past QUOTA_DOWN_THRESHOLD_S, or whose long-window remaining quota reads
+ * 0 (OVHcloud x-ratelimit-remaining-year/month), is not a transient
+ * throttle — the lane is down until the window resets and must stop
+ * reporting healthy / receiving attempts. Ordinary cooldowns cap at 600s
+ * (parseRetryAfter), which used to flatten OVH's ~34-day retry-after into
+ * a 10-minute cooldown after which the lane flipped back to "healthy"
+ * and kept burning attempts against a dead quota. Transient 429s (short
+ * retry-after, e.g. llm7's 545s) stay on the normal cooldown path and
+ * never mark a lane quota-down. */
+const QUOTA_DOWN_THRESHOLD_S = 3600; // retry-after beyond 1h = exhaustion, not throttle
+const QUOTA_DOWN_DEFAULT_S = 86_400; // remaining=0 with no retry-after: recheck in 24h
+const QUOTA_DOWN_MAX_S = 31_536_000; // sanity cap on a stored down-duration (~1 year)
 const GLOBAL_RPM_DEFAULT = 600; // admission backstop (env GLOBAL_RPM_LIMIT)
 const MAX_INFLIGHT_DEFAULT = 50; // admission backstop (env MAX_INFLIGHT)
 const CACHE_MAX_ENTRIES = 200;
@@ -180,6 +193,92 @@ const CACHE_MAX_ENTRIES = 200;
 /* ------------------------------------------------------------------ */
 /* Lane definitions                                                    */
 /* ------------------------------------------------------------------ */
+
+/* ------------------------------------------------------------------ */
+/* OpenRouter free-pool discovery (2026-11-27). The pool is NO LONGER  */
+/* a static list: it is discovered from the provider catalog          */
+/* (GET https://openrouter.ai/api/v1/models — public, no key needed)   */
+/* by filtering to zero-priced `:free` chat models, so new free        */
+/* models are picked up without code changes. Results are cached       */
+/* per-isolate for OR_CATALOG_TTL_MS; failures are negative-cached     */
+/* briefly and fall back to OPENROUTER_SEED_MODELS (the last            */
+/* hand-verified pool) so a catalog outage never empties the lane.     */
+/* OPENROUTER_MODELS env override still wins outright and skips        */
+/* discovery entirely. `openrouter/free` (the auto-router) is not a    */
+/* catalog `:free` model; it is appended last as the catch-all.        */
+/* ------------------------------------------------------------------ */
+const OPENROUTER_CATALOG_URL = "https://openrouter.ai/api/v1/models";
+const OPENROUTER_CATCH_ALL = "openrouter/free";
+const OR_CATALOG_TTL_MS = 6 * 3600_000; // successful discovery: 6h
+const OR_CATALOG_NEG_TTL_MS = 5 * 60_000; // failed discovery: retry in 5m
+const OR_CATALOG_TIMEOUT_MS = 5_000;
+const OR_POOL_MAX = 10; // bound per-request attempts (deadline budget)
+const OPENROUTER_SEED_MODELS = [
+  "nvidia/nemotron-3.5-lightning:free", // live-probed 200 (2026-10-06)
+  "google/gemma-4-31b-it:free", // live-probed 429 (recovers; rotation handles it)
+  "thinkingmachines/inkling:free", // 1M ctx, on the live free list
+  "poolside/laguna-s-2.1:free", // on the live free list
+];
+let orCatalogCache = { at: 0, models: null }; // models=null → no successful discovery yet
+
+/** Pure filter: catalog payload → ordered free chat-model id list. */
+function freeModelsFromCatalog(payload) {
+  const data = payload && Array.isArray(payload.data) ? payload.data : null;
+  if (!data) return null;
+  const ids = [];
+  for (const m of data) {
+    const id = m && typeof m.id === "string" ? m.id : "";
+    if (!id.endsWith(":free") || id === OPENROUTER_CATCH_ALL) continue;
+    const p = m.pricing || {};
+    // Pricing fields are decimal strings; a `:free` model must cost $0.
+    // Missing pricing is NOT proof of free — skip it.
+    if (Number(p.prompt) !== 0 || Number(p.completion) !== 0) continue;
+    // Chat models only: must accept text input and emit text.
+    const arch = m.architecture || {};
+    if (Array.isArray(arch.input_modalities) && !arch.input_modalities.includes("text")) continue;
+    if (Array.isArray(arch.output_modalities) && !arch.output_modalities.includes("text")) continue;
+    ids.push(id);
+  }
+  ids.sort(); // deterministic; per-request efficiency ordering re-ranks live
+  return ids.length ? ids.slice(0, OR_POOL_MAX) : null;
+}
+
+/**
+ * Discover the current free pool from the provider catalog.
+ * Returns an ordered id list (catch-all appended), or null when
+ * discovery is unavailable/empty — the caller then keeps the seed.
+ */
+async function discoverOpenRouterFreeModels(env) {
+  const now = Date.now();
+  const ttl = orCatalogCache.models ? OR_CATALOG_TTL_MS : OR_CATALOG_NEG_TTL_MS;
+  if (orCatalogCache.at && now - orCatalogCache.at < ttl) {
+    return orCatalogCache.models
+      ? [...orCatalogCache.models, OPENROUTER_CATCH_ALL]
+      : null;
+  }
+  try {
+    const headers = {
+      "HTTP-Referer": "https://cutecity.cc",
+      "X-Title": "CuteTentacleCloudCity",
+    };
+    if (env && env.OPENROUTER_KEY) headers.Authorization = "Bearer " + env.OPENROUTER_KEY;
+    const ctl = new AbortController();
+    const timer = setTimeout(() => ctl.abort(), OR_CATALOG_TIMEOUT_MS);
+    let res;
+    try {
+      res = await fetch(OPENROUTER_CATALOG_URL, { headers, signal: ctl.signal });
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!res || res.status !== 200) throw new Error("catalog HTTP " + (res && res.status));
+    const models = freeModelsFromCatalog(await res.json());
+    orCatalogCache = { at: now, models };
+    return models ? [...models, OPENROUTER_CATCH_ALL] : null;
+  } catch (_) {
+    orCatalogCache = { at: now, models: null }; // negative cache
+    return null;
+  }
+}
 
 function laneDefs(env) {
   return [
@@ -274,14 +373,16 @@ function laneDefs(env) {
       // pinning one. Candidates are efficiency-ordered per request; a 429'd
       // or dead model is skipped via its own cooldown/breaker while the lane
       // keeps serving. Env override: OPENROUTER_MODELS="a,b,c".
-      // openrouter/free (auto-router) stays last as the catch-all.
+      // Without an override the pool is DISCOVERED from the provider
+      // catalog lazily, on the lane's first attempt (see
+      // discoverOpenRouterFreeModels + attemptLane); the seed list
+      // below is only the fallback when discovery is unavailable, and
+      // openrouter/free stays last as the catch-all.
       models: splitModels(env.OPENROUTER_MODELS) || [
-        "nvidia/nemotron-3.5-lightning:free", // live-probed 200 (2026-10-06)
-        "google/gemma-4-31b-it:free", // live-probed 429 (recovers; rotation handles it)
-        "thinkingmachines/inkling:free", // 1M ctx, on the live free list
-        "poolside/laguna-s-2.1:free", // on the live free list
-        "openrouter/free", // auto-router catch-all (live-probed 200)
+        ...OPENROUTER_SEED_MODELS,
+        OPENROUTER_CATCH_ALL,
       ],
+      discoverModels: !splitModels(env.OPENROUTER_MODELS),
       rpmLimit: 20,
       supportsStream: true,
       buildRequest: (body, model, key) =>
@@ -526,6 +627,8 @@ function st(name) {
     lastFail: null,
     lastError: null,
     cooldownUntil: 0,
+    quotaDownUntil: 0, // long-window quota exhaustion: down until this instant
+    quotaReason: null, // which header evidence marked the lane quota-down
     skips: {},
     // Weekly budget allocator fields (hot layer; flushed to KV write-behind).
     tokTotal: 0, // observed completion tokens, all time this isolate
@@ -733,7 +836,7 @@ function isRepeatOffender(name, sig) {
 /*     lanes:   { lane: { wReq, wTokens, ok, fail, tokTotal,            */
 /*                         latTotalMs, latN, hedged } },                */
 /*     breakers:{ lane: { consecFail, openCount, cooldownUntil,         */
-/*                         lastError } },                              */
+/*                         quotaDownUntil, quotaReason, lastError } }, */
 /*     incidents: [ { ts, lane, sig, consecFail, backoffSec } ] }       */
 /* Per request: hydrate in-memory working copy from the doc (1 KV get  */
 /* on the hot path), run the existing logic untouched, then            */
@@ -792,6 +895,16 @@ async function hydrateShared(env) {
         s.cooldownUntil = Number(b.cooldownUntil) || 0;
         s.lastError = b.lastError || null;
       }
+      // Quota-down marks ride the same entry (additive fields; older
+      // docs simply lack them). Restored independently of the breaker
+      // cooldown so a multi-week exhaustion survives isolate turnover.
+      if (Number(b.quotaDownUntil) > now) {
+        const s = st(name);
+        if (Number(b.quotaDownUntil) > s.quotaDownUntil) {
+          s.quotaDownUntil = Number(b.quotaDownUntil);
+          s.quotaReason = b.quotaReason || null;
+        }
+      }
     }
     if (Array.isArray(doc.incidents) && doc.incidents.length) {
       const seen = new Set(incidents.map((i) => i.ts + "|" + i.lane + "|" + i.sig));
@@ -827,11 +940,13 @@ function deltasSince(base) {
     if (PACE_CEIL_PER_HR[name] && pace[name])
       d.pace[name] = { tokens: Math.max(0, Math.floor(pace[name].tokens || 0)), updated: new Date().toISOString() };
     const now = Date.now();
-    if (s.cooldownUntil > now || s.consecFail > 0) {
+    if (s.cooldownUntil > now || s.consecFail > 0 || s.quotaDownUntil > now) {
       d.breakers[name] = {
         consecFail: s.consecFail || 0,
         openCount: s.openCount || 0,
         cooldownUntil: s.cooldownUntil || 0,
+        quotaDownUntil: s.quotaDownUntil || 0,
+        quotaReason: s.quotaReason || null,
         lastError: s.lastError || null,
       };
     } else if (base && base.breakers.has(name)) {
@@ -875,6 +990,11 @@ async function persistShared(env, base) {
           consecFail: Math.max(Number(cur.consecFail) || 0, b.consecFail),
           openCount: Math.max(Number(cur.openCount) || 0, b.openCount),
           cooldownUntil: Math.max(Number(cur.cooldownUntil) || 0, b.cooldownUntil),
+          quotaDownUntil: Math.max(Number(cur.quotaDownUntil) || 0, b.quotaDownUntil || 0),
+          quotaReason:
+            (b.quotaDownUntil || 0) >= (Number(cur.quotaDownUntil) || 0)
+              ? b.quotaReason || cur.quotaReason || null
+              : cur.quotaReason || null,
           lastError: b.lastError || cur.lastError || null,
         };
       }
@@ -934,6 +1054,68 @@ function cooldownFor429(headers) {
   }
   return 60;
 }
+
+/**
+ * Long-window quota exhaustion evidence in a 429's headers, or null.
+ * Pure (headers only) so the harness can pin the boundary cases:
+ *  - x-ratelimit-remaining-year|month == 0 → the long window is spent;
+ *    down for retry-after when given, else a 24h recheck interval.
+ *  - retry-after beyond QUOTA_DOWN_THRESHOLD_S → down for that duration.
+ *  - ratelimit-reset (epoch) implying a wait beyond the threshold → same.
+ * A short retry-after (llm7's 545s) returns null: transient throttle,
+ * handled by the ordinary capped cooldown, never a quota-down mark.
+ */
+function quotaExhaustion(headers) {
+  if (!headers || typeof headers.get !== "function") return null;
+  const ra = parseInt(headers.get("retry-after"), 10);
+  const raSec = Number.isFinite(ra) && ra > 0 ? ra : 0;
+  let downSec = 0;
+  let reason = null;
+  for (const w of ["year", "month"]) {
+    const rem = headers.get("x-ratelimit-remaining-" + w);
+    if (rem !== null && rem !== undefined && Number(rem) === 0) {
+      downSec = raSec > 0 ? raSec : QUOTA_DOWN_DEFAULT_S;
+      reason = "x-ratelimit-remaining-" + w + ": 0";
+      break;
+    }
+  }
+  if (!reason && raSec > QUOTA_DOWN_THRESHOLD_S) {
+    downSec = raSec;
+    reason = "retry-after " + raSec + "s exceeds " + QUOTA_DOWN_THRESHOLD_S + "s threshold";
+  }
+  if (!reason) {
+    const reset = parseInt(headers.get("ratelimit-reset"), 10);
+    if (Number.isFinite(reset) && reset > 0) {
+      const nowS = Math.floor(Date.now() / 1000);
+      const wait = reset > nowS ? reset - nowS : 0; // epoch form only; seconds form is a cooldown
+      if (wait > QUOTA_DOWN_THRESHOLD_S) {
+        downSec = wait;
+        reason = "ratelimit-reset +" + wait + "s exceeds " + QUOTA_DOWN_THRESHOLD_S + "s threshold";
+      }
+    }
+  }
+  if (!reason) return null;
+  return { downSec: Math.min(downSec, QUOTA_DOWN_MAX_S), reason };
+}
+
+/**
+ * Mark a lane/model quota-down until its long window resets. The reset
+ * instant comes from the upstream's own headers, so NO jitter (unlike
+ * backoff cooldowns): the lane becomes eligible again exactly at reset.
+ * MAX semantics — a later, shorter mark never shortens an existing one.
+ */
+function recordQuotaDown(name, downSec, reason) {
+  const s = st(name);
+  const until = Date.now() + downSec * 1000;
+  if (until > s.quotaDownUntil) {
+    s.quotaDownUntil = until;
+    s.quotaReason = reason;
+  }
+  s.lastError = ("429 quota exhausted (" + reason + ")").slice(0, 300);
+}
+const quotaDown = (name) => Date.now() < st(name).quotaDownUntil;
+const quotaDownRemainingS = (name) =>
+  Math.max(0, Math.round((st(name).quotaDownUntil - Date.now()) / 1000));
 
 /* cyrb53 — non-crypto hash for cache keys (not a security boundary). */
 function cyrb53(str, seed = 0) {
@@ -1079,6 +1261,19 @@ async function attemptModel(lane, model, body, stream, ctx) {
     if (res.status === 429) {
       const wait = cooldownFor429(res.headers);
       recordThrottle(mkey, "429 rate limited", wait);
+      const qx = quotaExhaustion(res.headers);
+      if (qx) {
+        // Long-window quota exhaustion: the pool behind this endpoint is
+        // spent until reset (e.g. OVH anonymous: remaining-year 0,
+        // retry-after ~34 days). Mark it down so health stops calling it
+        // healthy and selection skips it until the reset instant; the
+        // quota is endpoint/account-level, so sibling models would hit
+        // the same wall — abort the lane for this request too.
+        recordQuotaDown(mkey, qx.downSec, qx.reason);
+        if (mkey !== lane.name) recordQuotaDown(lane.name, qx.downSec, qx.reason);
+        try { await res.body?.cancel(); } catch (_) {}
+        return { action: "next", error: mkey + ": 429 quota exhausted (" + qx.reason + ")", was429: true, abortLane: true };
+      }
       try { await res.body?.cancel(); } catch (_) {}
       if (lane.abortLaneOn429) {
         // Account-level quota (NVIDIA): the whole lane is throttled, not
@@ -1186,6 +1381,16 @@ async function attemptModel(lane, model, body, stream, ctx) {
  * lanes with abortLaneOn429). Same result contract as before.
  */
 async function attemptLane(lane, body, stream, ctx) {
+  // Lazy pool discovery (openrouter): refresh the candidate list from
+  // the provider catalog the first time this lane is actually attempted
+  // in a request, so requests served by earlier lanes never pay for it
+  // and health/admin paths never touch the catalog. Failure keeps the
+  // lane's current (seed) pool.
+  if (lane.discoverModels) {
+    lane.discoverModels = false;
+    const discovered = await discoverOpenRouterFreeModels(ctx.env);
+    if (discovered) lane.models = discovered;
+  }
   const models = lane.models && lane.models.length ? orderModelsForRequest(lane, body) : [lane.model];
   if (models.length === 0) {
     return { action: "next", error: lane.name + ": all models cooling down" };
@@ -1283,6 +1488,10 @@ function laneEligible(lane, ctx) {
   if (ctx.keylessOnly && !lane.keyless) { recordSkip(lane.name, "keyless-only"); return false; }
   if (ctx.stream && !lane.supportsStream) { recordSkip(lane.name, "no-stream"); return false; }
   if (isThrottled(lane.name, lane.rpmLimit)) { recordSkip(lane.name, "rpm-limit"); return false; }
+  // Quota-down checked before cooldown: a quota-down lane usually also
+  // carries the short 429 cooldown, and "quota-down" is the truthful,
+  // longer-lived reason it is being skipped.
+  if (quotaDown(lane.name)) { recordSkip(lane.name, "quota-down"); return false; }
   if (inCooldown(lane.name)) { recordSkip(lane.name, "cooldown"); return false; }
   return true;
 }
@@ -1400,7 +1609,9 @@ function splitModels(v) {
 const modelKey = (laneName, model) => laneName + "::" + model;
 
 function orderModels(lane) {
-  const alive = (lane.models || []).filter((m) => !inCooldown(modelKey(lane.name, m)));
+  const alive = (lane.models || []).filter(
+    (m) => !inCooldown(modelKey(lane.name, m)) && !quotaDown(modelKey(lane.name, m))
+  );
   const known = alive
     .map((m) => effScore(modelKey(lane.name, m)))
     .filter((s) => s !== null);
@@ -1458,7 +1669,7 @@ function orderModelsForRequest(lane, body) {
   const ordered = orderModels(lane);
   if (typeof lane.selectModel !== "function") return ordered;
   const pick = lane.selectModel(body);
-  if (!pick || inCooldown(modelKey(lane.name, pick))) return ordered;
+  if (!pick || inCooldown(modelKey(lane.name, pick)) || quotaDown(modelKey(lane.name, pick))) return ordered;
   return [pick, ...ordered.filter((m) => m !== pick)];
 }
 
@@ -1739,13 +1950,13 @@ async function handleChatInner(request, env, body) {
 
     let r, consumed = 1, winner = null, errs = [];
     if (canHedge) {
-      const h = await hedgedAttempt(lane, next, body, stream, { timeoutMs, deadlineAt }, hedgeAfterMs);
+      const h = await hedgedAttempt(lane, next, body, stream, { timeoutMs, deadlineAt, env }, hedgeAfterMs);
       r = h.action === "return" ? { action: "return", response: h.response } : { action: "next" };
       consumed = h.consumed;
       winner = h.winner || null;
       errs = h.errors; // [{ error, was429 }]
     } else {
-      r = await attemptLane(lane, body, stream, { timeoutMs, deadlineAt });
+      r = await attemptLane(lane, body, stream, { timeoutMs, deadlineAt, env });
       errs = r.action === "next" ? [{ error: r.error, was429: !!r.was429 }] : [];
     }
     i += consumed - 1;
@@ -1928,8 +2139,15 @@ async function handleHealth(env) {
       healthy:
         (lane.keyless ? true : !!lane.key) &&
         !inCooldown(lane.name) &&
+        !quotaDown(lane.name) &&
         !evidenceDead(lane, s),
       evidenceDead: evidenceDead(lane, s),
+      // Long-window quota exhaustion (e.g. OVH remaining-year 0): down
+      // until the upstream's own reset instant, reported explicitly so a
+      // multi-week outage never masquerades as a 10-minute cooldown.
+      quotaDown: quotaDown(lane.name),
+      quotaDownSecsRemaining: quotaDownRemainingS(lane.name),
+      quotaReason: quotaDown(lane.name) ? s.quotaReason || null : null,
       rpmUsed: s.ts.length,
       rpmLimit: lane.rpmLimit,
       success: s.ok,
@@ -1959,6 +2177,11 @@ async function handleHealth(env) {
                 fail: ms.fail,
                 consecFail: ms.consecFail,
                 inCooldown: inCooldown(k),
+                quotaDown: quotaDown(k),
+                healthy:
+                  !inCooldown(k) &&
+                  !quotaDown(k) &&
+                  !(ms.ok === 0 && ms.ok + ms.fail >= BREAKER_FAILS),
                 breakerOpen: inCooldown(k) && ms.consecFail >= BREAKER_FAILS,
                 effScore: effScore(k),
                 weekly: { req: ms.wReq, tokens: ms.wTokens },
@@ -2093,3 +2316,7 @@ export { selectNvidiaModel, estimatePromptTokens, modelTimeoutMs, orderModelsFor
 export { paceTake, paceLeft, pace, PACE_CEIL_PER_HR, tokensOf, effScore, orderLanes, orderEfficiency, weekStartOf };
 /* Durable allocator-state exports (test harness). */
 export { hydrateShared, persistShared, deltasSince, SHARED_KEY, SHARED_VERSION };
+/* OpenRouter dynamic-discovery exports (test harness). */
+export { freeModelsFromCatalog, discoverOpenRouterFreeModels, OPENROUTER_SEED_MODELS, OPENROUTER_CATCH_ALL };
+/* Lane-health honesty exports (test harness). */
+export { quotaExhaustion, recordQuotaDown, quotaDown, quotaDownRemainingS, QUOTA_DOWN_THRESHOLD_S, QUOTA_DOWN_DEFAULT_S };

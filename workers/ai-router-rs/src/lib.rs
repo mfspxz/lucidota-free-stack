@@ -71,7 +71,7 @@ use config_gen::{
     env_get, generate, parse_pin, resolve_specs, validate_kv_lane, EnvMap,
     GenOptions, KvLane, LaneSpec, PlanEntry, Tier,
 };
-use jsapi::{iso_js, js_err, js_json, js_string_of, now_ms, week_start_of};
+use jsapi::{iso_js, js_err, js_json, js_num, js_string_of, now_ms, week_start_of};
 use state::{RouterState, SharedDoc, SHARED_KEY, SHARED_VERSION};
 
 // ---------------------------------------------------------------------
@@ -315,16 +315,36 @@ impl RouterApp {
 
     /// The fetch dispatch, in the JS's order: hydrate shared
     /// state → route → per-route auth → handle → (chat only)
-    /// persist shared state inline. The JS persists in
-    /// `ctx.waitUntil` when a ctx exists and inline in its test
-    /// harness; the port persists inline always (one extra KV
-    /// round trip on chat responses, none on the response's
-    /// correctness — named in the report).
+    /// persist shared state. The JS persists in `ctx.waitUntil`
+    /// when a ctx exists and inline in its test harness; this
+    /// entry point is the harness shape (inline). Hosts with a
+    /// waitUntil equivalent call `handle_deferred` (D9).
     pub async fn handle(
         &self,
         req: ShellRequest,
         env: Arc<dyn ShellEnv>,
         kv: Option<Arc<dyn KvLike>>,
+    ) -> ShellResponse {
+        self.handle_deferred(req, env, kv, None).await
+    }
+
+    /// `handle` with the org-031 waitUntil equivalent: when
+    /// `defer` is supplied, the chat persist future is handed to
+    /// it (the wasm glue forwards to `Context::wait_until`) and
+    /// the response returns without waiting for the KV persist
+    /// round trip — chat response latency excludes the persist,
+    /// exactly as the JS worker behaves under `ctx.waitUntil`.
+    /// The persisted doc is identical: the same persist_state
+    /// future runs, only its scheduling moves off the response
+    /// path.
+    pub async fn handle_deferred(
+        &self,
+        req: ShellRequest,
+        env: Arc<dyn ShellEnv>,
+        kv: Option<Arc<dyn KvLike>>,
+        defer: Option<&mut (dyn FnMut(
+            std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'static>>,
+        ) + '_)>,
     ) -> ShellResponse {
         let env_map = snapshot_env(env.as_ref());
         self.hydrate(&kv).await;
@@ -363,7 +383,16 @@ impl RouterApp {
         let shell = build_shell(ctx);
         let resp = shell.handle(req, env).await;
         if route == Route::Chat {
-            self.persist(&kv).await;
+            match defer {
+                Some(defer) => {
+                    let state = self.state.clone();
+                    let kv = kv.clone();
+                    defer(Box::pin(async move {
+                        persist_state(state, kv).await;
+                    }));
+                }
+                None => self.persist(&kv).await,
+            }
         }
         resp
     }
@@ -395,10 +424,20 @@ impl RouterApp {
     }
 
     async fn persist(&self, kv: &Option<Arc<dyn KvLike>>) {
+        persist_state(self.state.clone(), kv.clone()).await;
+    }
+}
+
+/// The shared-state persist, as a free function over owned
+/// handles so it can be handed to a host deferral seam
+/// (D9: the org-031 waitUntil equivalent) as a 'static future.
+async fn persist_state(state: Arc<RouterState>, kv: Option<Arc<dyn KvLike>>) {
+    {
+        let kv = &kv;
         let Some(kv) = kv else { return };
         let now = now_ms();
         let (deltas, incidents) = {
-            let mut st = self.state.inner.lock().unwrap();
+            let mut st = state.inner.lock().unwrap();
             let d = st.deltas(now);
             let inc = st.incidents.clone();
             (d, inc)
@@ -425,7 +464,7 @@ impl RouterApp {
             .await
             .is_ok()
         {
-            let mut st = self.state.inner.lock().unwrap();
+            let mut st = state.inner.lock().unwrap();
             if deltas.incidents_dirty {
                 st.dirty_incidents = false;
             }
@@ -525,7 +564,10 @@ fn flat_failure(a: &Attempt, pool_lanes: &HashSet<String>) -> Option<FlatFailure
         AttemptOutcome::TransportError { message } => Some(FlatFailure {
             lane: a.lane.clone(),
             mkey,
-            tail: message.clone(),
+            // D10: normalize org-035's transport wording onto the
+            // JS tail shapes (`timeout after {ms}ms` /
+            // `network: {msg}`), byte-identical to ai-router.js.
+            tail: jsapi::normalize_transport_tail(message, a.latency_ms),
             was429: false,
         }),
         AttemptOutcome::ParseError { .. } => Some(FlatFailure {
@@ -696,7 +738,7 @@ fn build_shell(ctx: ReqCtx) -> Shell {
             let c = ctx;
             move |_req, _cx| {
                 let c = c.clone();
-                async move { Ok(handle_admin_debug(c)) }
+                async move { Ok(handle_admin_debug(c).await) }
             }
         });
     shell
@@ -956,6 +998,9 @@ async fn handle_chat_inner(req: ShellRequest, ctx: ReqCtx) -> ShellResponse {
                 stream,
                 lb_mode: lb_mode.clone(),
                 pin: pin.clone(),
+                // No host discovery wired yet: generation keeps
+                // the seed pool (see config_gen's discovery block).
+                discovered_openrouter: None,
             },
             &mut st,
             now,
@@ -1668,7 +1713,7 @@ fn lane_health(spec: &LaneSpec, ctx: &ReqCtx, now: i64) -> Value {
     };
     let rpm_used = st.stats_mut(&spec.name).rpm_used(now);
     let mut obj = json!({
-        "priority": spec.priority,
+        "priority": js_num(spec.priority),
         "tier": spec.tier.as_str(),
         "fragmentsOnly": spec.fragments_only,
         "model": spec.display_model,
@@ -1754,7 +1799,7 @@ fn handle_root(ctx: ReqCtx) -> ShellResponse {
         .map(|l| {
             json!({
                 "name": l.name,
-                "priority": l.priority,
+                "priority": js_num(l.priority),
                 "tier": l.tier.as_str(),
                 "weight": l.weight(),
                 "source": l.source,
@@ -1787,7 +1832,7 @@ fn handle_admin_lanes_get(ctx: ReqCtx) -> ShellResponse {
         .map(|l| {
             json!({
                 "name": l.name,
-                "priority": l.priority,
+                "priority": js_num(l.priority),
                 "tier": l.tier.as_str(),
                 "keyless": l.tier == Tier::Keyless,
                 "fragmentsOnly": l.fragments_only,
@@ -1955,8 +2000,23 @@ async fn handle_admin_flush(ctx: ReqCtx) -> ShellResponse {
     )
 }
 
-fn handle_admin_debug(ctx: ReqCtx) -> ShellResponse {
+async fn handle_admin_debug(ctx: ReqCtx) -> ShellResponse {
     let now = now_ms();
+    // D11: the JS re-reads the shared doc from KV at debug time
+    // (`kv.get(SHARED_KEY, "json")` inside the handler); a doc
+    // mutated mid-request renders mutated, and a corrupt doc
+    // renders null. The port previously rendered the doc hydrated
+    // at this request's start (st.last_doc).
+    let doc_lanes = match &ctx.kv {
+        Some(kv) => match kv.get(SHARED_KEY).await {
+            Ok(Some(text)) => match serde_json::from_str::<SharedDoc>(&text) {
+                Ok(doc) => serde_json::to_value(&doc.lanes).unwrap_or(Value::Null),
+                Err(_) => Value::Null,
+            },
+            _ => Value::Null,
+        },
+        None => Value::Null,
+    };
     let st = ctx.state.inner.lock().unwrap();
     let mut mem = Map::new();
     for (k, s) in st.stats.iter() {
@@ -1971,10 +2031,6 @@ fn handle_admin_debug(ctx: ReqCtx) -> ShellResponse {
             }),
         );
     }
-    let doc_lanes = match &st.last_doc {
-        Some(doc) => serde_json::to_value(&doc.lanes).unwrap_or(Value::Null),
-        None => Value::Null,
-    };
     js_json(
         200,
         &json!({
@@ -2030,7 +2086,7 @@ mod glue {
     static APP: OnceLock<RouterApp> = OnceLock::new();
 
     #[event(fetch)]
-    pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
+    pub async fn fetch(req: Request, env: Env, ctx: Context) -> Result<Response> {
         let app = APP.get_or_init(|| {
             RouterApp::new(transport::SharedTransport(Arc::new(
                 ref_https_transport::HostTransport,
@@ -2076,8 +2132,15 @@ mod glue {
                     .ok()
             })
             .map(|kv| Arc::new(WasmKv { kv }) as Arc<dyn KvLike>);
+        // D9: persist rides ctx.waitUntil, off the response path
+        // (the JS worker's exact shape).
+        let mut defer = |fut: std::pin::Pin<
+            Box<dyn std::future::Future<Output = ()> + 'static>,
+        >| {
+            ctx.wait_until(async move { fut.await });
+        };
         let resp = app
-            .handle(shell_req, Arc::new(shell_env), kv)
+            .handle_deferred(shell_req, Arc::new(shell_env), kv, Some(&mut defer))
             .await;
         let headers = worker::Headers::new();
         for (k, v) in &resp.headers {

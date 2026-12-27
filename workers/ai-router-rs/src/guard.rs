@@ -91,7 +91,7 @@ impl RouterSink {
     }
 }
 
-impl ReceiptSink for RouterSink {
+impl ReceiptSink<CallReceipt> for RouterSink {
     fn record(&self, receipt: &CallReceipt) {
         let now = now_ms();
         let mut st = self.state.inner.lock().unwrap();
