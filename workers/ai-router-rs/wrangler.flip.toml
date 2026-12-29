@@ -1,0 +1,16 @@
+# ai-router FLIP config — PREPARED 2026-11-24 (INX-029 boundary).
+# DO NOT DEPLOY from a lane: the production flip is owner-executed
+# per FLIP-PROCEDURE.md step 4. This file is the prepared flip
+# config: production name + the production LANES_KV binding
+# preserved (id verified against production wrangler.toml and the
+# live /health durable:true baseline of 2026-11-24).
+name = "ai-router"
+main = "build/worker/shim.mjs"
+compatibility_date = "2026-10-01"
+
+[build]
+command = "worker-build --release"
+
+[[kv_namespaces]]
+binding = "LANES_KV"
+id = "12bdef850f5642f793fafebd1afe06bb"
